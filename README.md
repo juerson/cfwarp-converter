@@ -2,7 +2,7 @@
 
 cfwarp转换工具集，将 Cloudflare WARP 官方的 WireGuard（AmneziaWG ） 和 Masque 协议接口转换到第三方代理软件中使用。
 
-一对一转换的部分代码在分支：https://github.com/juerson/cfwarp-converter/tree/sing
+一对一转换的部分旧代码在分支：https://github.com/juerson/cfwarp-converter/tree/sing
 
 ### 一、支持
 
@@ -11,7 +11,7 @@ cfwarp转换工具集，将 Cloudflare WARP 官方的 WireGuard（AmneziaWG ） 
 | Throne for PC / Android | ✅ | ✅ | ✅ | ❌ |
 | [NekoBox by qr243vbi](# "v5.11.28.3 版本为基准") | ✅ | ❌ | ✅ | ❌ |
 | [NekoBox For PC](# "v4.0.1-v4.2.7 老版本") / Android     |     ✅     | ❌ | ❌ | ❌ |
-| v2rayN / v2rayNG | ✅ | ❌ | ❌ | ❌ |
+| v2rayN / v2rayNG | ✅ | ✅ | ❌ | ❌ |
 | [Hiddify](# "新版支持") for PC / Android | ✅ | ✅ | ✅ | [❌](# "没有用到 OpenVPN") |
 | [sing-box 内核](# "包括桌面端 SFW 和安卓端 SFA") | ✅ | ❌ | ❌ | ✅ |
 | sing-box-lx 内核 | ✅ | ✅ | ✅ | ✅ |
@@ -32,8 +32,8 @@ cfwarp转换工具集，将 Cloudflare WARP 官方的 WireGuard（AmneziaWG ） 
 
 ##### 2、xray 内核代表
 
-+ [v2rayN](https://github.com/2dust/v2rayN)（暂不支持 AmneziaWG 和 Masque 协议）
-+ [v2rayNG](https://github.com/2dust/v2rayNG)（暂不支持 AmneziaWG 和 Masque 协议）
++ [v2rayN](https://github.com/2dust/v2rayN)（暂不支持 AmneziaWG 协议；8.x 支持 Masque）
++ [v2rayNG](https://github.com/2dust/v2rayNG)（暂不支持 AmneziaWG 协议；2.4.3+ 支持 Masque）
 + ……
 
 ##### 3、mihomo 内核代表
@@ -94,6 +94,8 @@ cfwarp转换工具集，将 Cloudflare WARP 官方的 WireGuard（AmneziaWG ） 
 
   注意：**clash-rs** API服务需要secret密码，自己在配置文件中修改，或转换前在`配置文件\clash-rs.yaml`中修改 `secret: "clashrs-9093"`。
 
+- 7、v2rayN/v2rayNG 的 masque 链接需要服务器证书指纹（v2rayN 的 CertSha / v2rayNG 分享链接里的 pcs 参数，即服务器证书 DER 的 SHA-256，只能在线 QUIC 握手抓取、无法离线推导）：固定逻辑为「缓存未过期（7 天，看 `配置文件\masque-cert-sha.json` 的 updated）直接复用 → 过期/文件不在就自动重抓并更新缓存 → 重抓失败就报错停止生成（避免产出不可用链接）」；`--cert-sha` 指定时强行采用并写入缓存，不做连通性验证（v2rayNG 节点编辑页可以抓到指纹）。
+
 
 ### 二、使用
 
@@ -138,6 +140,9 @@ venv\Scripts\activate
 python register.py
 # (可选)CLI命令 -- 查看帮助
 python main.py -h
+# (可选)MASQUE 分享链接：v2rayn=PC 端 v2rayn://masque/<json>，v2rayng=安卓端 masque://
+python main.py v2rayn --protocol masque --limit 30
+python main.py v2rayng --protocol masque --limit 30
 ...
 ```
 
