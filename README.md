@@ -146,6 +146,35 @@ python main.py v2rayng --protocol masque --limit 30
 ...
 ```
 
+#### 可选：Cloudflare Zero Trust（WARP Teams）
+
+默认 `python register.py` 注册的是消费者版 WARP。如果组织允许自建 WARP 设备，可额外传入团队名（`<team>.cloudflareaccess.com` 中的 `<team>`）：
+
+```cmd
+# 方式一：Access Service Token（非交互，适合脚本或计划任务）
+set CF_CLIENT_ID=xxxxxxxxxxxxxxxx
+set CF_CLIENT_SECRET=yyyyyyyyyyyyyyyy
+python register.py --type masque --team your-team
+# 也可以直接用参数传入（等价于上面的环境变量）
+python register.py --type masque --team your-team --access-client-id xxxxxxxx --access-client-secret yyyyyyyy
+
+# 方式二：浏览器登录后粘贴回调（不传 Service Token 时会提示）
+python register.py --type wireguard --team your-team
+# 浏览器打开 https://your-team.cloudflareaccess.com/warp 完成登录，
+# 把跳转的 com.cloudflare.warp://.../auth?token=... 粘贴回终端
+
+# 也可以直接传回调地址或 Access JWT
+python register.py --type masque --team your-team --access-jwt "com.cloudflare.warp://..."
+```
+
+说明：
+
+- 不传 `--team` 时，`register.py` 的行为与原来完全一致，仍注册消费者版 WARP。
+- Zero Trust MASQUE 的 SNI 会写入 `配置文件/masque-config.json` 的 `server_name`，并默认使用注册返回的 Zero Trust 端点（`162.159.197.0/24`、`2606:4700:102::/48`）；需要自定义优选 IP 时仍可传 `--source` / `--file`。
+- Zero Trust WireGuard 会直接写入 `配置文件/wg-config.conf`，无需额外参数。
+- 可用 `--device-name NAME` 指定设备名称；如果 Service Token 方式注册 MASQUE 失败，可改用浏览器回调 `--access-jwt`。
+- 该功能依赖 Cloudflare 未公开接口，可能随客户端版本变化，请仅用于自己有权使用的组织。
+
 注意：注册wg和masque账号的，请勿滥用，不要使劲薅。
 
 ### 三、截图

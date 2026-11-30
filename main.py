@@ -394,6 +394,13 @@ class MasqueConfig:
     public_key: str  # 去掉 PEM 头尾的节点公钥
     ipv4: str
     ipv6: str
+    # 消费者版为 consumer-masque.cloudflareclient.com；
+    # Zero Trust 注册时 register.py 会写入 zt-masque.cloudflareclient.com
+    server_name: str = MASQUE_SERVER_NAME
+    # Zero Trust 团队名（消费者版为空）与注册返回的专用端点
+    zero_trust: str = ""
+    endpoint_v4: str = ""
+    endpoint_v6: str = ""
 
 
 def load_masque_config(path: Path = DIR_USQUE_CONF) -> MasqueConfig:
@@ -414,7 +421,71 @@ def load_masque_config(path: Path = DIR_USQUE_CONF) -> MasqueConfig:
         public_key=pub_key,
         ipv4=config["ipv4"],
         ipv6=config["ipv6"],
+        server_name=str(
+            config.get("server_name") or config.get("sni") or MASQUE_SERVER_NAME
+        ).strip()
+        or MASQUE_SERVER_NAME,
+        zero_trust=str(config.get("zero_trust") or "").strip(),
+        endpoint_v4=str(config.get("endpoint_v4") or "").strip(),
+        endpoint_v6=str(config.get("endpoint_v6") or "").strip(),
     )
+
+
+# Zero Trust 注册返回的端点默认使用的 MASQUE 端口（与 ip.txt 的端口集合一致）
+MASQUE_STANDARD_PORTS = ("443", "500", "1701", "4500", "4443", "8443", "8095")
+_ZT_ENDPOINT_NOTICE_SHOWN = False
+
+
+def _join_host_port(host: str, port: str) -> str:
+    host = str(host).strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def masque_config_endpoints(config: MasqueConfig) -> list[Endpoint]:
+    """把 Zero Trust 注册返回的 IPv4/IPv6 端点展开成 ip:port 列表。"""
+    hosts = [host for host in (config.endpoint_v4, config.endpoint_v6) if host]
+    return [
+        split_endpoint(_join_host_port(host, port))
+        for host in hosts
+        for port in MASQUE_STANDARD_PORTS
+    ]
+
+
+def load_masque_endpoints(
+    args: argparse.Namespace, config: MasqueConfig | None = None
+) -> list[Endpoint]:
+    """MASQUE 端点来源：Zero Trust 默认用注册返回的端点，否则按 --source/--file。
+
+    Zero Trust 的 MASQUE 服务位于 162.159.197.0/24 / 2606:4700:102::/48，
+    与消费者版 ip.txt 中的 162.159.198/199 不同，因此默认优先使用注册端点；
+    显式传 --source/--file 时仍以用户指定的数据源为准。
+    """
+    global _ZT_ENDPOINT_NOTICE_SHOWN
+    config = config or load_masque_config()
+    # 兼容早期只写了 server_name 的配置：SNI 不是消费者版时同样按 Zero Trust 处理
+    is_zero_trust = bool(config.zero_trust) or (
+        config.server_name != MASQUE_SERVER_NAME
+    )
+    explicit = bool(getattr(args, "file", None)) or getattr(
+        args, "source", None
+    ) is not None
+    if is_zero_trust and not explicit:
+        endpoints = masque_config_endpoints(config)
+        if endpoints:
+            if not _ZT_ENDPOINT_NOTICE_SHOWN:
+                hosts = ", ".join(
+                    host for host in (config.endpoint_v4, config.endpoint_v6) if host
+                )
+                print(
+                    f"[*] Zero Trust 模式：默认使用注册端点 {hosts}"
+                    "（可用 --source/--file 覆盖）"
+                )
+                _ZT_ENDPOINT_NOTICE_SHOWN = True
+            return endpoints
+        print("[!] Zero Trust 配置缺少注册端点，回退到 --source/--file 数据源")
+    return load_endpoints(resolve_protocol_source(args, "masque"))
 
 
 # ============================================================================
@@ -442,26 +513,55 @@ class MasqueCertError(RuntimeError):
     """MASQUE 证书指纹抓取失败。"""
 
 
-def _masque_cert_cache_read(ignore_ttl: bool = False) -> str:
-    """读证书指纹缓存 masque-cert-sha.json；ignore_ttl=True 时连过期值也返回。"""
+def _masque_cert_cache_read(
+    sni: str = MASQUE_SERVER_NAME, ignore_ttl: bool = False
+) -> str:
+    """读证书指纹缓存 masque-cert-sha.json；按 SNI 区分消费者版/Zero Trust。
+
+    ignore_ttl=True 时连过期值也返回。兼容旧版单条 {"sha256","updated"} 格式。
+    """
     try:
         data = json.loads(DIR_MASQUE_CERT_CACHE.read_text(encoding="utf-8"))
-        sha = str(data.get("sha256", "")).lower()
+        entries = data.get("entries")
+        if isinstance(entries, dict):
+            entry = entries.get(sni) or {}
+        elif data.get("sni", MASQUE_SERVER_NAME) == sni:
+            entry = data
+        else:
+            return ""
+        sha = str(entry.get("sha256", "")).lower()
         if not re.fullmatch(r"[0-9a-f]{64}", sha):
             return ""
-        if not ignore_ttl and time.time() - float(data.get("updated", 0)) > MASQUE_CERT_CACHE_TTL:
+        if (
+            not ignore_ttl
+            and time.time() - float(entry.get("updated", 0)) > MASQUE_CERT_CACHE_TTL
+        ):
             return ""
         return sha
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError, AttributeError):
         return ""
 
 
-def _masque_cert_cache_write(sha: str) -> None:
-    """写证书指纹缓存；失败不打断主流程（下次运行重抓即可）。"""
+def _masque_cert_cache_write(sha: str, sni: str = MASQUE_SERVER_NAME) -> None:
+    """写证书指纹缓存；按 SNI 保存，失败不打断主流程（下次运行重抓即可）。"""
     try:
+        try:
+            data = json.loads(DIR_MASQUE_CERT_CACHE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        entries = data.get("entries")
+        if not isinstance(entries, dict):
+            entries = {}
+            legacy_sha = str(data.get("sha256", "")).lower()
+            if re.fullmatch(r"[0-9a-f]{64}", legacy_sha):
+                entries[data.get("sni", MASQUE_SERVER_NAME)] = {
+                    "sha256": legacy_sha,
+                    "updated": data.get("updated", 0),
+                }
+        entries[sni] = {"sha256": sha, "updated": int(time.time())}
         DIR_MASQUE_CERT_CACHE.parent.mkdir(parents=True, exist_ok=True)
         DIR_MASQUE_CERT_CACHE.write_text(
-            json.dumps({"sha256": sha, "updated": int(time.time())}, ensure_ascii=False),
+            json.dumps({"entries": entries}, ensure_ascii=False),
             encoding="utf-8",
         )
     except OSError:
@@ -515,7 +615,9 @@ def fetch_masque_cert_sha256(
         raise MasqueCertError(f"QUIC 连接失败：{server}:{port}（{error}）") from error
 
 
-def resolve_masque_cert_sha(explicit: str, endpoints: list[Endpoint]) -> str:
+def resolve_masque_cert_sha(
+    explicit: str, endpoints: list[Endpoint], sni: str = MASQUE_SERVER_NAME
+) -> str:
     """确定 MASQUE 证书指纹（固定逻辑，如下）：
 
     1. --cert-sha 显式指定 → 校验 64 位 hex 后强行采用并写入缓存，不做连通性验证；
@@ -528,9 +630,9 @@ def resolve_masque_cert_sha(explicit: str, endpoints: list[Endpoint]) -> str:
     if sha:
         if not re.fullmatch(r"[0-9a-f]{64}", sha):
             die(f"--cert-sha 需要 64 位 hex 指纹，收到：{explicit!r}")
-        _masque_cert_cache_write(sha)  # 强行采用并覆盖缓存，不管能否连通验证
+        _masque_cert_cache_write(sha, sni)  # 强行采用并覆盖缓存，不管能否连通验证
         return sha
-    cached = _masque_cert_cache_read()
+    cached = _masque_cert_cache_read(sni)
     if cached:
         return cached
     if not endpoints:
@@ -538,14 +640,14 @@ def resolve_masque_cert_sha(explicit: str, endpoints: list[Endpoint]) -> str:
     errors = []
     for ep in endpoints[:3]:
         try:
-            sha = fetch_masque_cert_sha256(ep.host_bare, int(ep.port))
+            sha = fetch_masque_cert_sha256(ep.host_bare, int(ep.port), sni=sni)
         except MasqueCertError as error:
             errors.append(f"    {ep.host_bare}:{ep.port} → {error}")
             continue
-        _masque_cert_cache_write(sha)
+        _masque_cert_cache_write(sha, sni)
         print(f"[*] 已抓取 MASQUE 证书指纹并缓存：{sha}")
         return sha
-    stale = _masque_cert_cache_read(ignore_ttl=True)
+    stale = _masque_cert_cache_read(sni, ignore_ttl=True)
     stale_hint = (
         f"\n缓存中的旧指纹（确认证书未轮换可用 --cert-sha 强行采用）：{stale}"
         if stale
@@ -586,7 +688,7 @@ def build_v2rayn_masque_link(
         "Network": "raw",  # MASQUE 节点的占位值，v2rayN 生成内核配置时改写为 masque
         "StreamSecurity": "tls",
         "AllowInsecure": "false",
-        "Sni": MASQUE_SERVER_NAME,
+        "Sni": config.server_name,
         "MuxEnabled": False,
         "CertSha": cert_sha,
         "AlterId": 0,
@@ -624,7 +726,7 @@ def build_v2rayng_masque_link(
     """生成 v2rayNG 安卓端 masque 链接（MasqueFmt.toUri 格式，参数序与实机导出一致）。"""
     address = f"{config.ipv4}/32\n{config.ipv6}/128"  # v2rayNG 用 \n 分隔两族地址
     query = [
-        ("vcn", MASQUE_SERVER_NAME),  # 服务器域名核对（verifyPeerCertByName）
+        ("vcn", config.server_name),  # 服务器域名核对（verifyPeerCertByName）
         ("pcs", cert_sha),  # 证书指纹（pinnedCA256）
         ("security", "tls"),
         ("address", address),  # 本地接口地址（带 CIDR）
@@ -1133,7 +1235,7 @@ def collect_masque_nodes(
     mtu = resolve_mtu(args.mtu, None, DEFAULT_MTU_MASQUE)
 
     if picked is None:
-        endpoints = load_endpoints(resolve_protocol_source(args, "masque"))
+        endpoints = load_masque_endpoints(args, config)
         take = args.limit if limit is None else limit
         picked = pick_endpoints(endpoints, take, args.no_ipv6)
         source_total = len(endpoints)
@@ -1151,6 +1253,7 @@ def collect_masque_nodes(
                 "public_key": config.public_key,
                 "ipv4": config.ipv4,
                 "ipv6": config.ipv6,
+                "server_name": config.server_name,
                 "mtu": mtu,
             }
         )
@@ -1286,6 +1389,7 @@ def masque_node_to_mihomo(node: dict[str, Any]) -> dict[str, Any]:
         "udp": True,
         "remote-dns-resolve": True,
         "dns": list(WG_DNS_SERVERS),
+        "sni": node.get("server_name", MASQUE_SERVER_NAME),
     }
 
 
@@ -1325,7 +1429,10 @@ def masque_node_to_singbox(node: dict[str, Any]) -> dict[str, Any]:
         "ip": node["ipv4"],
         "ipv6": node["ipv6"],
         "mtu": node["mtu"],
-        "tls": {"enabled": True, "server_name": MASQUE_SERVER_NAME},
+        "tls": {
+            "enabled": True,
+            "server_name": node.get("server_name", MASQUE_SERVER_NAME),
+        },
     }
 
 
@@ -1525,7 +1632,7 @@ class ThroneConverter(BaseConverter):
         config = load_masque_config()
         mtu = resolve_mtu(args.mtu, None, DEFAULT_MTU_MASQUE)
         if picked is None:
-            endpoints = load_endpoints(resolve_protocol_source(args, "masque"))
+            endpoints = load_masque_endpoints(args, config)
             picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
             source_total = len(endpoints)
         links = []
@@ -1540,7 +1647,7 @@ class ThroneConverter(BaseConverter):
                 "server": ip,
                 "server_port": port,
                 "tag": name,
-                "tls": {"enabled": True, "server_name": MASQUE_SERVER_NAME},
+                "tls": {"enabled": True, "server_name": config.server_name},
                 "type": "masque",
             }
             links.append(
@@ -1573,7 +1680,7 @@ class ThroneConverter(BaseConverter):
                 name_offset=split - 1,
             )
         else:
-            masque_endpoints = load_endpoints(resolve_protocol_source(args, "masque"))
+            masque_endpoints = load_masque_endpoints(args)
             wg_endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
             masque_picked = pick_endpoints(masque_endpoints, args.limit, args.no_ipv6)
             wg_picked = pick_endpoints(wg_endpoints, args.limit, args.no_ipv6)
@@ -1700,7 +1807,7 @@ class HiddifyConverter(BaseConverter):
         addr6 = f"&addr6={config.ipv6}" if config.ipv6 else ""
 
         if picked is None:
-            endpoints = load_endpoints(resolve_protocol_source(args, "masque"))
+            endpoints = load_masque_endpoints(args, config)
             picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
             source_total = len(endpoints)
         lines = []
@@ -1712,7 +1819,7 @@ class HiddifyConverter(BaseConverter):
             lines.append(
                 f"masque://?key={key}&peer={peer}&addr={config.ipv4}{addr6}"
                 f"&{endpoint_key}={ep.host}:{ep.port}&transport=auto"
-                f"&sni={MASQUE_SERVER_NAME}&mtu={mtu}#{quote(remarks)}"
+                f"&sni={config.server_name}&mtu={mtu}#{quote(remarks)}"
             )
         return lines
 
@@ -1720,7 +1827,7 @@ class HiddifyConverter(BaseConverter):
         """masque 用 ip.txt、后半用 result.csv：各占上限一半，短缺时另一方补足；
         后半是 wg 还是 awg 由 --amnezia 决定。"""
         total = args.limit
-        masque_endpoints = load_endpoints(resolve_protocol_source(args, "masque"))
+        masque_endpoints = load_masque_endpoints(args)
         masque_picked = pick_endpoints(masque_endpoints, total // 2, args.no_ipv6)
         wg_endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
         wg_picked = pick_endpoints(
@@ -1953,10 +2060,12 @@ class _V2rayDustBase(BaseConverter):
         """
         config = load_masque_config()
         if picked is None:
-            endpoints = load_endpoints(resolve_protocol_source(args, "masque"))
+            endpoints = load_masque_endpoints(args, config)
             picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
             source_total = len(endpoints)
-        cert_sha = resolve_masque_cert_sha(getattr(args, "cert_sha", ""), picked)
+        cert_sha = resolve_masque_cert_sha(
+            getattr(args, "cert_sha", ""), picked, config.server_name
+        )
         lines = []
         for i, ep in enumerate(picked):
             remarks = node_name(
@@ -1983,7 +2092,7 @@ class _V2rayDustBase(BaseConverter):
                 name_offset=split,
             )
         else:
-            masque_endpoints = load_endpoints(resolve_protocol_source(args, "masque"))
+            masque_endpoints = load_masque_endpoints(args)
             wg_endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
             masque_picked = pick_endpoints(masque_endpoints, args.limit, args.no_ipv6)
             wg_picked = pick_endpoints(wg_endpoints, args.limit, args.no_ipv6)
