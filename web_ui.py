@@ -20,6 +20,7 @@ main.py 只 import 本模块并调用 server_sub_page()；CLI 转换命令不经
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import socket
@@ -239,7 +240,8 @@ CLIENT_ALIASES = {
     "sn": "Android NekoBox",
     "throne": "Throne PC/Android",
     "nyamebox": "NyameBox/NekoBox",
-    "v2rayn": "v2rayN(G)",
+    "v2rayn": "v2rayN PC 端",
+    "v2rayng": "v2rayNG 安卓端",
     "mihomo": "mihomo 内核",
     "clashrs": "clash-rs 内核",
     "singbox": "sing-box/sing-box-lx 内核",
@@ -247,7 +249,9 @@ CLIENT_ALIASES = {
 }
 
 # 这些客户端的 --source 支持"按协议默认"：留空时 wg=result.csv、masque=ip.txt
-PROTOCOL_SOURCE_CLIENTS = {"mihomo", "singbox", "hiddify"}
+PROTOCOL_SOURCE_CLIENTS = {
+    "throne", "mihomo", "singbox", "hiddify", "v2rayn", "v2rayng"
+}
 
 
 def _form_fields() -> str:
@@ -593,6 +597,10 @@ def _form_argv(client: str, form: dict[str, str]) -> list[str]:
     return argv
 
 
+# redirect_stdout 是进程级全局状态，ThreadingHTTPServer 下并发转换必须串行
+_CONVERT_LOCK = threading.Lock()
+
+
 def _run_client_in_memory(client: str, argv: list[str]) -> str:
     """按客户端解析 argv 并实时转换一次，结果写内存收集器。"""
     converter_cls = CONVERTERS.get(client)
@@ -607,13 +615,17 @@ def _run_client_in_memory(client: str, argv: list[str]) -> str:
     args.output = "<内存>"
 
     _local.sink = []
+    captured = io.StringIO()  # 截获转换过程的 print，die() 报错时原样回传给网页
     try:
-        conv.run(args)
+        with _CONVERT_LOCK, contextlib.redirect_stdout(captured):
+            conv.run(args)
     except SystemExit as error:  # die() 用 sys.exit 报错，转为 400 纯文本
-        raise ValueError(f"转换参数或配置文件有误（退出码 {error.code}）") from error
+        reason = captured.getvalue().strip()
+        raise ValueError(reason or f"转换参数或配置文件有误（退出码 {error.code}）") from error
     finally:
         chunks = _local.sink
         _local.sink = None
+    print(captured.getvalue(), end="", flush=True)  # 转换日志照常进服务端控制台
     if not chunks:
         raise RuntimeError("该转换器没有产生任何输出")
     return chunks[-1]
@@ -861,7 +873,7 @@ def server_sub_page(host: str, port: int) -> None:
         print(f"  局域网访问 http://{lan_ip}:{port}/", flush=True)
         if host != "0.0.0.0":
             print(
-                "  （手机扫码访问需 --host 0.0.0.0 启动；sub 内容含私钥，仅限可信网络）",
+                "  （手机扫码访问需 server --host 0.0.0.0 启动；sub 内容含私钥，仅限可信网络）",
                 flush=True,
             )
     else:

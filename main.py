@@ -8,7 +8,8 @@
 子命令与协议：
     nekoray    wg → nekoray://custom# 分享链接，NekoBox (原4.0.1 - Throne 4.2.7 2024年历史版本)
     sn         wg → sn://wg? 分享链接（Android NekoBox）
-    v2rayn     wg → wireguard:// 链接（v2rayN/v2rayNG），有bug，导不入v2rayNG
+    v2rayn     wg/masque → wireguard://（wg）或 v2rayn://masque/<json>（PC 端 8.x）
+    v2rayng    wg/masque → wireguard://（wg）或 masque://（安卓端 2.4.3+）
     nyamebox   wg → nekoray://wireguard# 链接（NyameBox；--amnezia 时输出 wg:// 链接）
     throne     wg/masque → Throne 分享链接，Throne新版本
     hiddify    wg/masque → Hiddify 分享链接（wg + --amnezia 输出 awg://）
@@ -33,6 +34,7 @@
     python main.py hiddify --source csv --amnezia
     python main.py mihomo  --protocol mq --source csv --limit 30
     python main.py singbox --protocol masque --source txt
+    python main.py v2rayng --protocol masque --limit 30
     python main.py nekoray --source csv --server
     python main.py server
     python main.py         （不带参数 = 同 server，启动本地订阅页面）
@@ -44,9 +46,11 @@ import argparse
 import ast
 import base64
 import builtins
+import hashlib
 import json
 import re
 import sys
+import time
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -78,6 +82,10 @@ else:
 
 DIR_WG_CONF = BASE_DIR / "配置文件" / "wg-config.conf"
 DIR_USQUE_CONF = BASE_DIR / "配置文件" / "masque-config.json"
+# MASQUE 服务器证书指纹缓存（v2rayN CertSha / v2rayNG pcs 参数），见第五点五部分
+DIR_MASQUE_CERT_CACHE = BASE_DIR / "配置文件" / "masque-cert-sha.json"
+# 指纹缓存有效期（秒）：Cloudflare 轮换证书不频繁，超期后重抓、失败回退过期值
+MASQUE_CERT_CACHE_TTL = 7 * 24 * 3600
 DIR_CLASH_TEMPLATE = BASE_DIR / "配置文件" / "clash.yaml"
 DIR_CLASHRS_TEMPLATE = BASE_DIR / "配置文件" / "clash-rs.yaml"
 DIR_SINGBOX_TEMPLATE = BASE_DIR / "配置文件" / "sing-box.json"
@@ -410,6 +418,232 @@ def load_masque_config(path: Path = DIR_USQUE_CONF) -> MasqueConfig:
 
 
 # ============================================================================
+# 第五点五部分 MASQUE 证书指纹 + 2dust 双端分享链接
+# ============================================================================
+# v2rayN PC 端（8.0.2+）与 v2rayNG 安卓端（2.4.3+）各有一种 masque 分享链接：
+#   v2rayn://masque/<urlsafe-base64(JSON)>  —— v2rayN ServiceLib/Handler/Fmt/
+#       InnerFmt.cs：ProfileItem 序列化成 JSON（ProtoExtra/TransportExtra 平铺为
+#       Obj、去掉空值与 Subid），base64 换 urlsafe 字符集再去掉填充；
+#       ConfigVersion 固定 4，ConfigType=14(EConfigType.MASQUE)
+#   masque://私钥@host:port?vcn=..&pcs=..&security=tls&address=..&alpn=h3
+#       &insecure=0&publickey=..&dns=..&type=masque&allowInsecure=0#备注
+#       —— v2rayNG fmt/MasqueFmt.kt + fmt/FmtBase.kt（参数序与实机导出一致）
+# 两种格式都必须带服务器证书指纹（v2rayN 的 CertSha 字段 / v2rayNG 的 pcs 参数）。
+# 源码里它不是离线推导的：客户端运行时对端点做 QUIC(h3) 握手，取叶子证书 DER
+# 原始字节算 SHA-256（v2rayNG CertificateFingerprintManager → AndroidLibXrayLite
+# fetchQUICCertSha256；v2rayN CertPemManager.GetCertSha256Thumbprint 同值），
+# 最终落到内核 tlsSettings.pinnedPeerCertSha256。指纹随 Cloudflare 证书轮换而
+# 变化，本工具按相同逻辑用 aioquic 在线抓取并缓存（MASQUE 端点仅 QUIC 可达，
+# TCP TLS 握手会被直接重置，故不能像 v2rayN 桌面版那样走 SslStream）。
+# ============================================================================
+
+
+class MasqueCertError(RuntimeError):
+    """MASQUE 证书指纹抓取失败。"""
+
+
+def _masque_cert_cache_read(ignore_ttl: bool = False) -> str:
+    """读证书指纹缓存 masque-cert-sha.json；ignore_ttl=True 时连过期值也返回。"""
+    try:
+        data = json.loads(DIR_MASQUE_CERT_CACHE.read_text(encoding="utf-8"))
+        sha = str(data.get("sha256", "")).lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            return ""
+        if not ignore_ttl and time.time() - float(data.get("updated", 0)) > MASQUE_CERT_CACHE_TTL:
+            return ""
+        return sha
+    except (OSError, TypeError, ValueError):
+        return ""
+
+
+def _masque_cert_cache_write(sha: str) -> None:
+    """写证书指纹缓存；失败不打断主流程（下次运行重抓即可）。"""
+    try:
+        DIR_MASQUE_CERT_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        DIR_MASQUE_CERT_CACHE.write_text(
+            json.dumps({"sha256": sha, "updated": int(time.time())}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def fetch_masque_cert_sha256(
+    server: str, port: int, sni: str = MASQUE_SERVER_NAME, timeout: float = 5.0
+) -> str:
+    """QUIC(h3) 握手抓取服务器叶子证书，返回 DER 原始字节的 SHA-256（64 位小写 hex）。
+
+    与 v2rayNG 节点编辑页「抓取证书指纹」（libv2ray fetchQuicCertSha256）结果一致。
+    """
+    import asyncio
+    import ssl
+
+    try:
+        from aioquic.asyncio.client import connect as quic_connect
+        from aioquic.quic.configuration import QuicConfiguration
+        from cryptography.hazmat.primitives.serialization import Encoding
+    except ImportError as error:  # 延迟导入：不自动抓指纹时不强依赖 aioquic
+        raise MasqueCertError(
+            f"自动抓取证书指纹需要 aioquic（pip install aioquic）：{error}"
+        ) from error
+
+    async def _fetch() -> str:
+        configuration = QuicConfiguration(
+            is_client=True,
+            alpn_protocols=["h3"],
+            server_name=sni,
+            verify_mode=ssl.CERT_NONE,  # 只抓指纹，不校验证书链
+        )
+        async with quic_connect(server, port, configuration=configuration) as client:
+            connection = getattr(client, "quic_connection", None) or client._quic
+            certificates = connection.tls.peer_certificates
+            if not certificates:
+                raise MasqueCertError("QUIC 握手完成但未返回服务器证书")
+            leaf = certificates[0].public_bytes(Encoding.DER)
+            return hashlib.sha256(leaf).hexdigest()
+
+    async def _with_timeout() -> str:
+        return await asyncio.wait_for(_fetch(), timeout)
+
+    if sys.platform == "win32":  # aioquic 在 Windows 需要 selector 事件循环
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    try:
+        return asyncio.run(_with_timeout())
+    except TimeoutError as error:
+        raise MasqueCertError(f"QUIC 握手超时（{timeout:g}s）：{server}:{port}") from error
+    except OSError as error:
+        raise MasqueCertError(f"QUIC 连接失败：{server}:{port}（{error}）") from error
+
+
+def resolve_masque_cert_sha(explicit: str, endpoints: list[Endpoint]) -> str:
+    """确定 MASQUE 证书指纹（固定逻辑，如下）：
+
+    1. --cert-sha 显式指定 → 校验 64 位 hex 后强行采用并写入缓存，不做连通性验证；
+    2. 缓存未过期（看 updated 字段，7 天内）→ 直接用缓存值，不联网；
+    3. 缓存缺失/过期 → 逐个节点（最多 3 个）QUIC 现抓，成功即更新缓存备用；
+    4. 现抓全部失败 → 报错退出、不生成任何节点（避免带过期指纹产出不可用链接）；
+       报错会附缓存里的旧指纹，确认证书未轮换时可用 --cert-sha 强行采用。
+    """
+    sha = re.sub(r"[\s:]", "", explicit or "").lower()
+    if sha:
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            die(f"--cert-sha 需要 64 位 hex 指纹，收到：{explicit!r}")
+        _masque_cert_cache_write(sha)  # 强行采用并覆盖缓存，不管能否连通验证
+        return sha
+    cached = _masque_cert_cache_read()
+    if cached:
+        return cached
+    if not endpoints:
+        die("没有可用节点，无法自动抓取 MASQUE 证书指纹；请用 --cert-sha 手动指定")
+    errors = []
+    for ep in endpoints[:3]:
+        try:
+            sha = fetch_masque_cert_sha256(ep.host_bare, int(ep.port))
+        except MasqueCertError as error:
+            errors.append(f"    {ep.host_bare}:{ep.port} → {error}")
+            continue
+        _masque_cert_cache_write(sha)
+        print(f"[*] 已抓取 MASQUE 证书指纹并缓存：{sha}")
+        return sha
+    stale = _masque_cert_cache_read(ignore_ttl=True)
+    stale_hint = (
+        f"\n缓存中的旧指纹（确认证书未轮换可用 --cert-sha 强行采用）：{stale}"
+        if stale
+        else ""
+    )
+    die(
+        "自动抓取 MASQUE 证书指纹失败，已停止生成节点（避免产出带过期指纹的不可用链接）：\n"
+        + "\n".join(errors)
+        + stale_hint
+        + "\n可改用 --cert-sha 手动指定（v2rayNG 节点编辑页可抓取）"
+    )
+
+
+def _v2rayn_index_id(private_key: str) -> str:
+    """v2rayn:// 链接里的 IndexId：仅展示用，导入时 v2rayN 会重新生成；
+    取私钥哈希保证同一节点多次导出时保持稳定。"""
+    digest = hashlib.sha256(private_key.encode("utf-8")).digest()[:4]
+    return base64.b64encode(digest).decode("ascii").rstrip("=")
+
+
+def build_v2rayn_masque_link(
+    config: MasqueConfig, endpoint: Endpoint, remarks: str, cert_sha: str
+) -> str:
+    """生成 v2rayN PC 端 masque 链接：v2rayn://masque/<urlsafe-base64(JSON)>。
+
+    JSON 字段名/顺序与 v2rayN 8.0.2 实机导出一致（ProfileItem + ProtoExtraObj/
+    TransportExtraObj），紧凑序列化（无空格）后转 urlsafe base64 去填充。
+    """
+    ip, port = endpoint.host_bare, int(endpoint.port)
+    profile = {
+        "IndexId": _v2rayn_index_id(config.private_key),
+        "ConfigType": 14,  # EConfigType.MASQUE
+        "ConfigVersion": 4,
+        "DisplayLog": True,
+        "Remarks": remarks,
+        "Address": ip,
+        "Port": port,
+        "Network": "raw",  # MASQUE 节点的占位值，v2rayN 生成内核配置时改写为 masque
+        "StreamSecurity": "tls",
+        "AllowInsecure": "false",
+        "Sni": MASQUE_SERVER_NAME,
+        "MuxEnabled": False,
+        "CertSha": cert_sha,
+        "AlterId": 0,
+        "ProtoExtraObj": {
+            "VmessSecurity": "auto",
+            "VlessEncryption": "none",
+            "WgMtu": 1280,  # v2rayN 新建 MASQUE 节点的默认值（仅 WireGuard 协议用到）
+            "WarpPublicKey": config.public_key,  # 服务器静态公钥（PEM 正文）
+            "WarpPrivateKey": config.private_key,  # PKCS#8 EC P-256 私钥
+            "WarpAddress": f"{config.ipv4},{config.ipv6}",  # 本地接口地址（逗号分隔）
+        },
+        "TransportExtraObj": {
+            "RawHeaderType": "none",
+            "XhttpMode": "auto",
+            "GrpcMode": "gun",
+            "KcpHeaderType": "none",
+            "XdriveService": "s3",
+            "XdriveS3Region": "auto",
+            "XdriveS3PathStyle": True,
+        },
+    }
+    encoded = (
+        base64.urlsafe_b64encode(
+            json.dumps(profile, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+    return f"v2rayn://masque/{encoded}"
+
+
+def build_v2rayng_masque_link(
+    config: MasqueConfig, endpoint: Endpoint, remarks: str, cert_sha: str
+) -> str:
+    """生成 v2rayNG 安卓端 masque 链接（MasqueFmt.toUri 格式，参数序与实机导出一致）。"""
+    address = f"{config.ipv4}/32\n{config.ipv6}/128"  # v2rayNG 用 \n 分隔两族地址
+    query = [
+        ("vcn", MASQUE_SERVER_NAME),  # 服务器域名核对（verifyPeerCertByName）
+        ("pcs", cert_sha),  # 证书指纹（pinnedCA256）
+        ("security", "tls"),
+        ("address", address),  # 本地接口地址（带 CIDR）
+        ("alpn", "h3"),
+        ("insecure", "0"),
+        ("publickey", config.public_key),  # 服务器静态公钥（PEM 正文）
+        ("dns", ""),
+        ("type", "masque"),
+        ("allowInsecure", "0"),
+    ]
+    query_string = "&".join(f"{key}={quote(value, safe='')}" for key, value in query)
+    return (
+        f"masque://{quote(config.private_key, safe='')}"
+        f"@{endpoint.host}:{endpoint.port}?{query_string}"
+        f"#{quote(remarks, safe='')}"
+    )
+
+
+# ============================================================================
 # 第六部分 SN 链接序列化（Android NekoBox 专用）
 # 类名/字段名与 NekoBoxForAndroid 源码一一对应（MatsuriDayo/NekoBoxForAndroid）：
 #   fmt/Serializable.kt               → KryoSerializable
@@ -618,7 +852,7 @@ def add_source_args(parser: argparse.ArgumentParser, default_source: str) -> Non
 def add_protocol_source_args(
     parser: argparse.ArgumentParser, with_wg: bool = True
 ) -> None:
-    """mihomo/sing-box/hiddify 专用：wg 与 masque 默认读取不同数据源。"""
+    """wg/masque 双协议客户端专用：留空时两类节点默认读取不同数据源。"""
     parser.add_argument(
         "--source",
         choices=["csv", "txt"],
@@ -1211,7 +1445,9 @@ class SnLinkConverter(BaseConverter):
 @register_converter("throne", "wg/masque → Throne 分享链接", default_output="sub.txt")
 class ThroneConverter(BaseConverter):
     def fill_parser(self, parser: argparse.ArgumentParser) -> None:
-        add_source_args(parser, self.default_source)
+        # --source 留空时按协议默认（wg=result.csv、masque=ip.txt），
+        # 显式 --source csv/txt 仍然统一覆盖两类节点。
+        add_protocol_source_args(parser, with_wg=False)
         add_output_arg(parser, self.default_output)
         add_protocol_arg(parser)
         add_mtu_arg(parser)
@@ -1249,7 +1485,7 @@ class ThroneConverter(BaseConverter):
         amnezia_random, amnezia_fixed = amnezia_mode(args.amnezia)
 
         if picked is None:
-            endpoints = load_endpoints(resolve_source_path(args))
+            endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
             picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
             source_total = len(endpoints)
         lines = []
@@ -1289,7 +1525,7 @@ class ThroneConverter(BaseConverter):
         config = load_masque_config()
         mtu = resolve_mtu(args.mtu, None, DEFAULT_MTU_MASQUE)
         if picked is None:
-            endpoints = load_endpoints(resolve_source_path(args))
+            endpoints = load_endpoints(resolve_protocol_source(args, "masque"))
             picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
             source_total = len(endpoints)
         links = []
@@ -1316,18 +1552,44 @@ class ThroneConverter(BaseConverter):
         return links
 
     def _run_mix(self, args: argparse.Namespace) -> None:
-        """wg + masque 对半混合：同一数据源按前后对半切分，masque 在前、wg 在后。"""
-        endpoints = load_endpoints(resolve_source_path(args))
-        picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
-        split = len(picked) // 2
-        lines = self._masque_lines(
-            args, picked=picked[:split], source_total=len(endpoints)
-        ) + self._wg_lines(
-            args,
-            picked=picked[split:],
-            source_total=len(endpoints),
-            name_offset=split - 1,
-        )
+        """wg + masque 对半混合。
+
+        同一数据源（默认之外显式指定了 --source，或 wg/masque 默认路径相同）
+        按前后对半切分，避免同 IP 重复两种节点；默认按协议取不同数据源
+        （wg=result.csv、masque=ip.txt）时各占上限一半，一方短缺时另一方补足。
+        输出 masque 在前、wg 在后，别名连续编号。
+        """
+        wg_path = resolve_protocol_source(args, "wg")
+        if wg_path == resolve_protocol_source(args, "masque"):
+            endpoints = load_endpoints(wg_path)
+            picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
+            split = len(picked) // 2
+            lines = self._masque_lines(
+                args, picked=picked[:split], source_total=len(endpoints)
+            ) + self._wg_lines(
+                args,
+                picked=picked[split:],
+                source_total=len(endpoints),
+                name_offset=split - 1,
+            )
+        else:
+            masque_endpoints = load_endpoints(resolve_protocol_source(args, "masque"))
+            wg_endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
+            masque_picked = pick_endpoints(masque_endpoints, args.limit, args.no_ipv6)
+            wg_picked = pick_endpoints(wg_endpoints, args.limit, args.no_ipv6)
+            wg_count, masque_count = mixed_quotas(
+                args.limit, len(wg_picked), len(masque_picked)
+            )
+            lines = self._masque_lines(
+                args,
+                picked=masque_picked[:masque_count],
+                source_total=len(masque_endpoints),
+            ) + self._wg_lines(
+                args,
+                picked=wg_picked[:wg_count],
+                source_total=len(wg_endpoints),
+                name_offset=max(masque_count - 1, 0),
+            )
         save_links(args, lines, "Throne(wg+masque)")
 
 
@@ -1597,35 +1859,72 @@ class NyameBoxConverter(BaseConverter):
         save_links(args, lines, "NyameBox")
 
 
-@register_converter(
-    "v2rayn",
-    "wg → wireguard:// 分享链接（v2rayN / v2rayNG）",
-    default_output="sub.txt",
-)
-class V2rayNConverter(BaseConverter):
+class _V2rayDustBase(BaseConverter):
+    """2dust 双端（v2rayN PC / v2rayNG 安卓）共用骨架。
+
+    两端的 wireguard:// 链接格式完全相同（wg/mix 模式共用同一份生成代码），
+    仅 masque 链接构造不同：子类用 masque_builder 指定各自的构造函数。
+    以后任何一端调整分享格式，只需要改对应 builder 或子类的一行指向；
+    若某端开始兼容对方的链接格式，也只是改这个指向，不需要合并转换器。
+    """
+
+    # masque 链接构造函数：build_v2rayn_masque_link（PC）/ build_v2rayng_masque_link（安卓）
+    masque_builder = staticmethod(build_v2rayn_masque_link)
+    # 结果提示里的客户端名（save_links 的 kind 前缀）
+    client_label = "v2rayN"
+
     def fill_parser(self, parser: argparse.ArgumentParser) -> None:
-        add_source_args(parser, self.default_source)
+        add_protocol_source_args(parser, with_wg=False)
         add_output_arg(parser, self.default_output)
+        add_protocol_arg(parser)
         add_mtu_arg(parser)
         add_limit_arg(parser, 500)
+        parser.add_argument(
+            "--cert-sha",
+            dest="cert_sha",
+            default="",
+            help="MASQUE 服务器证书 SHA-256 指纹（64 位 hex）：留空自动 QUIC 抓取"
+            "（缓存到 配置文件/masque-cert-sha.json，7 天内直接复用）；"
+            "指定时强行采用并写入缓存，不做连通性验证",
+        )
 
     def run(self, args: argparse.Namespace) -> None:
+        if args.protocol == "mix":
+            self._run_mix(args)
+        elif args.protocol == "masque":
+            self._run_masque(args)
+        else:
+            self._run_wg(args)
+
+    def _run_wg(self, args: argparse.Namespace) -> None:
+        save_links(args, self._wg_lines(args), f"{self.client_label}(wg)")
+
+    def _wg_lines(
+        self,
+        args: argparse.Namespace,
+        picked: list[Endpoint] | None = None,
+        source_total: int | None = None,
+        name_offset: int = 0,
+    ) -> list[str]:
+        """生成 wireguard:// 分享链接（v2rayN/v2rayNG 通用）；picked 供混合模式复用。"""
         profile = load_wg_profile()
         private_key = profile.private_key
         public_key = profile.public_key or WG_FALLBACK_PUBLIC_KEY
         addresses = profile.addresses or [WG_FALLBACK_ADDRESS]
         mtu = resolve_mtu(args.mtu, profile.mtu, DEFAULT_MTU_WG)
         reserved = ",".join(map(str, profile.reserved_list))
-        # 不带 CIDR 掩码
-        # addr = re.sub(r"/\d+", "", ",".join(addresses).replace(" ", ""))
         # 带 CIDR 掩码
         addr = ",".join(addresses).replace(" ", "")
 
-        endpoints = load_endpoints(resolve_source_path(args))
-        total = len(endpoints)
+        if picked is None:
+            endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
+            picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
+            source_total = len(endpoints)
         lines = []
-        for i, ep in enumerate(pick_endpoints(endpoints, args.limit, args.no_ipv6)):
-            remarks = node_name(i + 1, total, ep.host_bare, ep.port)
+        for i, ep in enumerate(picked):
+            remarks = node_name(
+                i + 1 + name_offset, source_total, ep.host_bare, ep.port
+            )
             lines.append(
                 f"wireguard://{quote(private_key, safe='')}@{ep.host}:{ep.port}?"
                 f"address={quote(addr, safe='')}&presharedkey="
@@ -1635,7 +1934,97 @@ class V2rayNConverter(BaseConverter):
                 f"&mtu={mtu}"
                 f"#{quote(remarks, safe='')}"
             )
-        save_links(args, lines, "v2rayN")
+        return lines
+
+    def _run_masque(self, args: argparse.Namespace) -> None:
+        save_links(args, self._masque_lines(args), f"{self.client_label}(masque)")
+
+    def _masque_lines(
+        self,
+        args: argparse.Namespace,
+        picked: list[Endpoint] | None = None,
+        source_total: int | None = None,
+        name_offset: int = 0,
+    ) -> list[str]:
+        """生成 masque 分享链接；picked 供混合模式复用数据源切片。
+
+        PC 端 v2rayn://masque/<urlsafe-base64(JSON)>、安卓端 masque://，
+        由子类的 masque_builder 决定。
+        """
+        config = load_masque_config()
+        if picked is None:
+            endpoints = load_endpoints(resolve_protocol_source(args, "masque"))
+            picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
+            source_total = len(endpoints)
+        cert_sha = resolve_masque_cert_sha(getattr(args, "cert_sha", ""), picked)
+        lines = []
+        for i, ep in enumerate(picked):
+            remarks = node_name(
+                i + 1 + name_offset, source_total, ep.host_bare, int(ep.port)
+            )
+            lines.append(self.masque_builder(config, ep, remarks, cert_sha))
+        return lines
+
+    def _run_mix(self, args: argparse.Namespace) -> None:
+        """wg + masque 对半混合：同一数据源按前后对半切分（避免同 IP 重复两种节点）；
+        不同数据源时各占上限一半、一方短缺时另一方补足，直到上限。
+        输出 masque 在前、wg 在后，别名连续编号。"""
+        wg_path = resolve_protocol_source(args, "wg")
+        if wg_path == resolve_protocol_source(args, "masque"):
+            pool = load_endpoints(wg_path)
+            picked = pick_endpoints(pool, args.limit, args.no_ipv6)
+            split = len(picked) // 2
+            lines = self._masque_lines(
+                args, picked=picked[:split], source_total=len(pool)
+            ) + self._wg_lines(
+                args,
+                picked=picked[split:],
+                source_total=len(pool),
+                name_offset=split,
+            )
+        else:
+            masque_endpoints = load_endpoints(resolve_protocol_source(args, "masque"))
+            wg_endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
+            masque_picked = pick_endpoints(masque_endpoints, args.limit, args.no_ipv6)
+            wg_picked = pick_endpoints(wg_endpoints, args.limit, args.no_ipv6)
+            wg_count, masque_count = mixed_quotas(
+                args.limit, len(wg_picked), len(masque_picked)
+            )
+            lines = self._masque_lines(
+                args,
+                picked=masque_picked[:masque_count],
+                source_total=len(masque_endpoints),
+            ) + self._wg_lines(
+                args,
+                picked=wg_picked[:wg_count],
+                source_total=len(wg_endpoints),
+                name_offset=masque_count,
+            )
+        save_links(args, lines, f"{self.client_label}(wg+masque)")
+
+
+@register_converter(
+    "v2rayn",
+    "wg/masque → wireguard:// 或 v2rayn://masque/<json>（v2rayN PC 端 8.x）",
+    default_output="sub.txt",
+)
+class V2rayNConverter(_V2rayDustBase):
+    """v2rayN PC 端：masque 输出内部 JSON 分享格式 v2rayn://masque/<base64>。"""
+
+    masque_builder = staticmethod(build_v2rayn_masque_link)
+    client_label = "v2rayN"
+
+
+@register_converter(
+    "v2rayng",
+    "wg/masque → wireguard:// 或 masque://（v2rayNG 安卓端 2.4.3+）",
+    default_output="sub.txt",
+)
+class V2rayNgConverter(_V2rayDustBase):
+    """v2rayNG 安卓端：masque 输出 masque:// 分享链接。"""
+
+    masque_builder = staticmethod(build_v2rayng_masque_link)
+    client_label = "v2rayNG"
 
 
 # ---- mihomo 配置类转换器 ---------------------------------------
