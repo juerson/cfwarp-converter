@@ -502,8 +502,6 @@ def load_masque_config(path: Path = DIR_USQUE_CONF) -> MasqueConfig:
 # Zero Trust 默认端点使用的端口集合（MASQUE 与 WireGuard 各自官方支持的回退端口）
 MASQUE_STANDARD_PORTS = ("443", "500", "1701", "4500", "4443", "8443", "8095")
 WG_STANDARD_PORTS = ("2408", "500", "1701", "4500")
-_ZT_ENDPOINT_NOTICE_SHOWN = False
-_ZT_WG_ENDPOINT_NOTICE_SHOWN = False
 
 
 def _shuffled_endpoints(items) -> list[Endpoint]:
@@ -512,70 +510,123 @@ def _shuffled_endpoints(items) -> list[Endpoint]:
     return pool
 
 
-def zero_trust_wg_endpoints() -> list[Endpoint]:
-    """162.159.193.0/24 的全部主机 × WireGuard 支持端口，打乱后作为默认数据源。"""
-    hosts = ipaddress.ip_network(ZT_WG_CIDR_V4).hosts()
-    return _shuffled_endpoints(
-        split_endpoint(f"{host}:{port}")
-        for host in hosts
-        for port in WG_STANDARD_PORTS
-    )
+class TeamEndpointSource:
+    """团队版（Zero Trust）官方默认端点；所有转换器共用这一份生成逻辑。
+
+    Cloudflare One Client 文档给出的入口：
+      * WireGuard: 162.159.193.0/24，默认 2408，回退 500/1701/4500；
+      * MASQUE:    162.159.197.0/24，实测可用 .1 / .2（IPv6 暂不纳入）。
+
+    生成后打乱顺序，等价于把「CIDR 内全部 IP × 支持端口」当成一个优选数据源。
+    """
+
+    @staticmethod
+    def wg() -> list[Endpoint]:
+        """162.159.193.0/24 全部主机 × WireGuard 支持端口，打乱。"""
+        hosts = ipaddress.ip_network(ZT_WG_CIDR_V4).hosts()
+        return _shuffled_endpoints(
+            split_endpoint(f"{host}:{port}")
+            for host in hosts
+            for port in WG_STANDARD_PORTS
+        )
+
+    @staticmethod
+    def masque() -> list[Endpoint]:
+        """162.159.197.1 / .2 × MASQUE 支持端口，打乱。"""
+        return _shuffled_endpoints(
+            split_endpoint(f"{host}:{port}")
+            for host in ZT_MASQUE_V4_HOSTS
+            for port in MASQUE_STANDARD_PORTS
+        )
 
 
-def zero_trust_masque_endpoints() -> list[Endpoint]:
-    """官方实测可用的 162.159.197.1 / .2 × MASQUE 支持端口，打乱后作为默认数据源。"""
-    return _shuffled_endpoints(
-        split_endpoint(f"{host}:{port}")
-        for host in ZT_MASQUE_V4_HOSTS
-        for port in MASQUE_STANDARD_PORTS
-    )
+class EndpointSource:
+    """所有转换器统一的端点数据源策略。
+
+    优先级（显式 --source/--file 永远最高）：
+      1. --file / --source 显式指定 → 直接读用户文件；
+      2. 账号标记为团队版（warp_mode=zero_trust，含旧配置兼容）→ TeamEndpointSource；
+      3. 消费版 → 原协议默认文件（wg=result.csv、masque=ip.txt）。
+
+    团队版判断只认配置里的标记，不看 server_name，也不依赖证书指纹。
+    MASQUE 证书指纹只由 v2rayN/v2rayNG 使用，其余转换器一律忽略。
+    """
+
+    _zt_wg_notice_shown = False
+    _zt_masque_notice_shown = False
+
+    def __init__(self, args: argparse.Namespace):
+        self.args = args
+
+    def _explicit_path(self, protocol: str) -> Path | None:
+        """显式指定数据源时返回对应路径；未指定返回 None。"""
+        if not source_is_explicit(self.args):
+            return None
+        return resolve_protocol_source(self.args, protocol)
+
+    def shared_file(self) -> Path | None:
+        """混合模式下 wg/masque 是否共用同一个显式文件（按前后对半切分）。
+
+        未显式指定时返回 None：团队版按协议各自使用官方端点，消费版按协议
+        各自使用 result.csv / ip.txt，不做“同一文件对半切分”。
+        """
+        wg_path = self._explicit_path("wg")
+        if wg_path is None:
+            return None
+        masque_path = self._explicit_path("masque")
+        return wg_path if masque_path is not None and wg_path == masque_path else None
+
+    def wg(self, profile: WgProfile | None = None) -> list[Endpoint]:
+        path = self._explicit_path("wg")
+        if path is not None:
+            return load_endpoints(path)
+        profile = profile or load_wg_profile()
+        if profile.is_zero_trust:
+            if not EndpointSource._zt_wg_notice_shown:
+                print(
+                    "[*] Zero Trust 模式：默认使用官方 WireGuard CIDR 端点 "
+                    "162.159.193.0/24（可用 --source/--file 覆盖）"
+                )
+                EndpointSource._zt_wg_notice_shown = True
+            return TeamEndpointSource.wg()
+        return load_endpoints(resolve_protocol_source(self.args, "wg"))
+
+    def masque(self, config: MasqueConfig | None = None) -> list[Endpoint]:
+        path = self._explicit_path("masque")
+        if path is not None:
+            return load_endpoints(path)
+        config = config or load_masque_config()
+        if config.is_zero_trust:
+            if not EndpointSource._zt_masque_notice_shown:
+                print(
+                    "[*] Zero Trust 模式：默认使用官方 CIDR 端点 "
+                    "162.159.197.1 / 162.159.197.2（可用 --source/--file 覆盖）"
+                )
+                EndpointSource._zt_masque_notice_shown = True
+            return TeamEndpointSource.masque()
+        return load_endpoints(resolve_protocol_source(self.args, "masque"))
 
 
 def load_masque_endpoints(
     args: argparse.Namespace, config: MasqueConfig | None = None
 ) -> list[Endpoint]:
-    """MASQUE 端点来源：Zero Trust 默认用官方 CIDR 端点，否则按 --source/--file。
-
-    Zero Trust 的 MASQUE 服务位于 162.159.197.0/24，官方与实测可用的默认入口为
-    162.159.197.1 / 162.159.197.2；显式 --source/--file 时仍以用户数据源为准。
-    """
-    global _ZT_ENDPOINT_NOTICE_SHOWN
-    config = config or load_masque_config()
-    if config.is_zero_trust and not source_is_explicit(args):
-        if not _ZT_ENDPOINT_NOTICE_SHOWN:
-            print(
-                "[*] Zero Trust 模式：默认使用官方 CIDR 端点 "
-                "162.159.197.1 / 162.159.197.2（可用 --source/--file 覆盖）"
-            )
-            _ZT_ENDPOINT_NOTICE_SHOWN = True
-        return zero_trust_masque_endpoints()
-    return load_endpoints(resolve_protocol_source(args, "masque"))
+    """兼容入口：等价于 EndpointSource(args).masque(config)。"""
+    return EndpointSource(args).masque(config)
 
 
 def load_wg_endpoints(
     args: argparse.Namespace, profile: WgProfile | None = None
 ) -> list[Endpoint]:
-    """WireGuard 端点来源：Zero Trust 默认用官方 CIDR 端点，否则按 --source/--file。
-
-    Zero Trust WireGuard 使用 162.159.193.0/24（消费者版数据文件里的地址不适用），
-    默认展开 CIDR 内全部主机并遍历端口后打乱；显式 --source/--file 时以用户为准。
-    """
-    global _ZT_WG_ENDPOINT_NOTICE_SHOWN
-    profile = profile or load_wg_profile()
-    if profile.is_zero_trust and not source_is_explicit(args):
-        if not _ZT_WG_ENDPOINT_NOTICE_SHOWN:
-            print(
-                "[*] Zero Trust 模式：默认使用官方 WireGuard CIDR 端点 "
-                "162.159.193.0/24（可用 --source/--file 覆盖）"
-            )
-            _ZT_WG_ENDPOINT_NOTICE_SHOWN = True
-        return zero_trust_wg_endpoints()
-    return load_endpoints(resolve_protocol_source(args, "wg"))
+    """兼容入口：等价于 EndpointSource(args).wg(profile)。"""
+    return EndpointSource(args).wg(profile)
 
 
 # ============================================================================
 # 第五点五部分 MASQUE 证书指纹 + 2dust 双端分享链接
 # ============================================================================
+# 证书指纹（v2rayN 的 CertSha / v2rayNG 的 pcs）只由 v2rayN / v2rayNG 写入：
+# throne、hiddify、mihomo、sing-box 等转换器不读取缓存、不抓取、不写入，
+# 按普通 TLS 处理（与消费版一致）。
 # v2rayN PC 端（8.0.2+）与 v2rayNG 安卓端（2.4.3+）各有一种 masque 分享链接：
 #   v2rayn://masque/<urlsafe-base64(JSON)>  —— v2rayN ServiceLib/Handler/Fmt/
 #       InnerFmt.cs：ProfileItem 序列化成 JSON（ProtoExtra/TransportExtra 平铺为
@@ -1379,9 +1430,9 @@ def collect_mixed_nodes(args: argparse.Namespace) -> list[dict[str, Any]]:
     不同数据源时各占上限一半、一方短缺时另一方补足，直到上限。
     输出 masque 在前、wg 在后，别名连续编号。"""
     total = args.limit
-    wg_path = resolve_protocol_source(args, "wg")
-    if wg_path == resolve_protocol_source(args, "masque"):
-        pool = load_endpoints(wg_path)
+    shared = EndpointSource(args).shared_file()
+    if shared is not None:
+        pool = load_endpoints(shared)
         picked = pick_endpoints(pool, total, args.no_ipv6)
         split = len(picked) // 2
         masque_nodes = collect_masque_nodes(
@@ -1769,9 +1820,9 @@ class ThroneConverter(BaseConverter):
         （wg=result.csv、masque=ip.txt）时各占上限一半，一方短缺时另一方补足。
         输出 masque 在前、wg 在后，别名连续编号。
         """
-        wg_path = resolve_protocol_source(args, "wg")
-        if wg_path == resolve_protocol_source(args, "masque"):
-            endpoints = load_endpoints(wg_path)
+        shared = EndpointSource(args).shared_file()
+        if shared is not None:
+            endpoints = load_endpoints(shared)
             picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
             split = len(picked) // 2
             lines = self._masque_lines(
@@ -1928,22 +1979,37 @@ class HiddifyConverter(BaseConverter):
 
     def _run_mix(self, args: argparse.Namespace) -> None:
         """masque 用 ip.txt、后半用 result.csv：各占上限一半，短缺时另一方补足；
+        显式共用同一个 --source/--file 时按前后对半切分，避免同 IP 重复两种节点；
         后半是 wg 还是 awg 由 --amnezia 决定。"""
         total = args.limit
-        masque_endpoints = load_masque_endpoints(args)
-        masque_picked = pick_endpoints(masque_endpoints, total // 2, args.no_ipv6)
-        wg_endpoints = load_wg_endpoints(args)
-        wg_picked = pick_endpoints(
-            wg_endpoints, total - len(masque_picked), args.no_ipv6
-        )
-        lines = self._masque_lines(
-            args, picked=masque_picked, source_total=total
-        ) + self._wg_lines(
-            args,
-            picked=wg_picked,
-            source_total=total,
-            name_offset=len(masque_picked),
-        )
+        shared = EndpointSource(args).shared_file()
+        if shared is not None:
+            endpoints = load_endpoints(shared)
+            picked = pick_endpoints(endpoints, total, args.no_ipv6)
+            split = len(picked) // 2
+            lines = self._masque_lines(
+                args, picked=picked[:split], source_total=len(endpoints)
+            ) + self._wg_lines(
+                args,
+                picked=picked[split:],
+                source_total=len(endpoints),
+                name_offset=split,
+            )
+        else:
+            masque_endpoints = load_masque_endpoints(args)
+            masque_picked = pick_endpoints(masque_endpoints, total // 2, args.no_ipv6)
+            wg_endpoints = load_wg_endpoints(args)
+            wg_picked = pick_endpoints(
+                wg_endpoints, total - len(masque_picked), args.no_ipv6
+            )
+            lines = self._masque_lines(
+                args, picked=masque_picked, source_total=total
+            ) + self._wg_lines(
+                args,
+                picked=wg_picked,
+                source_total=total,
+                name_offset=len(masque_picked),
+            )
         amnezia_random, amnezia_fixed = amnezia_mode(args.amnezia)
         kind = "awg+masque" if (amnezia_random or amnezia_fixed) else "wg+masque"
         save_links(args, lines, f"Hiddify({kind})")
@@ -2181,9 +2247,9 @@ class _V2rayDustBase(BaseConverter):
         """wg + masque 对半混合：同一数据源按前后对半切分（避免同 IP 重复两种节点）；
         不同数据源时各占上限一半、一方短缺时另一方补足，直到上限。
         输出 masque 在前、wg 在后，别名连续编号。"""
-        wg_path = resolve_protocol_source(args, "wg")
-        if wg_path == resolve_protocol_source(args, "masque"):
-            pool = load_endpoints(wg_path)
+        shared = EndpointSource(args).shared_file()
+        if shared is not None:
+            pool = load_endpoints(shared)
             picked = pick_endpoints(pool, args.limit, args.no_ipv6)
             split = len(picked) // 2
             lines = self._masque_lines(

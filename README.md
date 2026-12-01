@@ -155,40 +155,56 @@ python main.py v2rayng --protocol masque --limit 30
 set CF_CLIENT_ID=xxxxxxxxxxxxxxxx
 set CF_CLIENT_SECRET=yyyyyyyyyyyyyyyy
 python register.py --type masque --team your-team
+# 或者 python register.py --type wireguard --team your-team
 # 也可以直接用参数传入（等价于上面的环境变量）
 python register.py --type masque --team your-team --access-client-id xxxxxxxx --access-client-secret yyyyyyyy
 
 # 方式二：浏览器登录后粘贴回调（不传 Service Token 时会提示）
-python register.py --type wireguard --team your-team
+python register.py --type masque --team your-team
+# 或者 python register.py --type wireguard --team your-team
 # 浏览器打开 https://your-team.cloudflareaccess.com/warp 完成登录，
 # 把跳转的 com.cloudflare.warp://.../auth?token=... 粘贴回终端
 
 # 也可以直接传回调地址或 Access JWT
-python register.py --type masque --team your-team --access-jwt "com.cloudflare.warp://..."
+python register.py --type wireguard --team your-team --access-jwt "com.cloudflare.warp://..."
 ```
 
 说明：
 
 - 不传 `--team` 时，`register.py` 的行为与原来完全一致，仍注册消费者版 WARP。
+
 - **Service Token 在哪拿、怎么放行**：
+  
   1. Zero Trust → `Access controls` → `Service credentials` → `Service Tokens` → `Create Service Token`。`Client Secret` 只在创建成功时显示一次。
   2. 同一个控制台 → `Access controls` → `Policies` → 新建策略：**Action 选 `Service Auth`（不是 `Allow`）**，Include → 选择器 `Service Token` → 选中刚创建的 Token → 保存。
-  3. 把这个策略加到设备注册权限：`Team & Resources` → `Devices` → `Device profiles` → `Management` → `Device enrollment` → `Device enrollment permissions` → `Manage` → `Policies` 标签 → 添加第 2 步的策略 → `Save`。（旧版界面在 `Settings` → `WARP Client` → `Device enrollment` → `Manage`）
-  4. 验证：`Team & Resources` → `Devices` 里新设备的 `Email` 显示为 `non_identity@<team>.cloudflareaccess.com`，说明走的是 Service Token。
+  3. 把这个策略加到设备注册权限：`Team & Resources` → `Devices` → `Management` → `Device enrollment` → `Device enrollment permissions` → `Manage` → `Policies` 标签（`add existing policy` 下拉框）→ 添加第 2 步的策略 → `Save`。
+  4. 验证：用团队版凭证执行一次 `register.py`，在 `Team & Resources` → `Devices` 里新设备的 `Email` 显示为 `non_identity@<team>.cloudflareaccess.com`，说明走的是 Service Token。
   - 注意：它不在 `Access controls` → `Applications` 的普通应用列表里，而是 WARP 设备注册专用权限；用浏览器登录拿 `--access-jwt` 时不需要这一步。
+  
 - 注册结果会在配置里写入显式标记，`main.py` 只按标记决定默认端点，不再靠 `server_name` 猜测账号类型：
   - `配置文件/masque-config.json` 的 `"warp_mode": "consumer" | "zero_trust"`；
   - `配置文件/wg-config.conf` 首行的 `# warp-mode: consumer | zero_trust`。
   - 旧配置没有标记时：MASQUE 若带 `zero_trust` 团队名或端点 IPv4 在 `162.159.197.0/24` 内，按团队版处理（IPv6 网段与消费者版重叠，不参与判断）；WireGuard 若 `Endpoint` 落在 `162.159.193.0/24` 内，按团队版处理。
+  
 - 团队版默认端点（仅当没有显式传 `--source` / `--file` 时生效）：
   - WireGuard：`162.159.193.0/24` 全部主机 × 支持端口 `2408/500/1701/4500`，随机打乱后作为数据源；
   - MASQUE：`162.159.197.0/24` 中实测可用的 `162.159.197.1`、`162.159.197.2` × 支持端口，随机打乱后作为数据源（IPv6 暂未纳入）。
+- 端点数据源由统一策略处理，所有转换器（v2rayN/v2rayNG/mihomo/sing-box/Throne/Hiddify/NekoRay/SN/NyameBox/clash-rs）一致：**显式 `--source`/`--file` > 团队版官方端点 > 消费版协议默认文件（wg=result.csv、masque=ip.txt）**。
+- MASQUE 证书指纹（`CertSha` / `pcs`）只由 v2rayN / v2rayNG 写入；其他转换器忽略它，按普通 TLS 处理（与消费版一致）。
+  
 - 需要自定义优选 IP 时照常传 `--source` / `--file`，会覆盖上面的默认端点。
+
 - `server_name` 只作为 TLS SNI 使用（默认 `zt-masque.cloudflareclient.com`），不再参与账号类型判断；若某个域名在你的网络下不稳定，可直接编辑该字段切换（`consumer-masque.cloudflareclient.com`、`notifications.cloudflareclient.com`、`api.devices.cloudflareclient.com` 等均可尝试）。
+
 - Zero Trust WireGuard 会直接写入 `配置文件/wg-config.conf`，无需额外参数。
+
 - 可用 `--device-name NAME` 指定设备名称；如果 Service Token 方式注册 MASQUE 失败，可改用浏览器回调 `--access-jwt`。Access JWT 有效期很短，报 `token is expired` / `code 1039` 时重新获取即可。
+
 - 该功能依赖 Cloudflare 未公开接口，可能随客户端版本变化，请仅用于自己有权使用的组织。
+
 - 入口IP：https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/deployment/firewall/#warp-ingress-ip
+
+- 参考图片见：[Zero Trust 注册截图](images/Zero%20Trust/) 文件夹。
 
 注意：注册wg和masque账号的，请勿滥用，不要使劲薅。
 

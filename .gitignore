@@ -6,3 +6,5 @@ scan*
 .*
 _*
 *copy*
+*.bak
+*.7z
