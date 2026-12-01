@@ -47,7 +47,9 @@ import ast
 import base64
 import builtins
 import hashlib
+import ipaddress
 import json
+import random
 import re
 import sys
 import time
@@ -131,6 +133,15 @@ SINGBOX_AI_RULE_URL = (
 
 # MASQUE 节点统一的 TLS SNI
 MASQUE_SERVER_NAME = "consumer-masque.cloudflareclient.com"
+
+# Zero Trust（团队版）专用入口网段（Cloudflare One Client 防火墙文档）：
+#   WireGuard 162.159.193.0/24（默认 2408，回退 500/1701/4500）
+#   MASQUE    162.159.197.0/24（IPv6 2606:4700:102::/48 与消费者版重叠，不能用于判断）
+# 消费者版常用的 162.159.198.0/24、162.159.199.0/24 不在此范围内。
+ZT_WG_CIDR_V4 = "162.159.193.0/24"
+ZT_MASQUE_V4_CIDR = "162.159.197.0/24"
+ZT_MASQUE_V4_HOSTS = ("162.159.197.1", "162.159.197.2")
+
 
 # mihomo / sing-box 模板里的占位节点（与 配置文件/clash.yaml、sing-box.json 对应）
 # 正则容忍冒号后与方括号内的 0 个或多个空格
@@ -251,10 +262,22 @@ class WgProfile:
     addresses: list[str] = field(default_factory=list)
     mtu: str | None = None
     reserved_raw: str = ""
+    # register.py 写入的显式标记：consumer / zero_trust
+    warp_mode: str = ""
+    # wg-config.conf 的 Endpoint（用于兼容没有标记的旧配置）
+    endpoint: str = ""
 
     @property
     def reserved_list(self) -> list[int]:
         return parse_reserved(self.reserved_raw)
+
+    @property
+    def is_zero_trust(self) -> bool:
+        if self.warp_mode:
+            return self.warp_mode == "zero_trust"
+        # 旧配置没有标记：Endpoint 落在 Zero Trust WireGuard 网段内时按团队版处理
+        host = self.endpoint.rsplit(":", 1)[0] if self.endpoint else ""
+        return _host_in_network(host, ZT_WG_CIDR_V4)
 
 
 def parse_wg_conf(conf_file: Path) -> WgProfile:
@@ -264,6 +287,12 @@ def parse_wg_conf(conf_file: Path) -> WgProfile:
         for line in rf:
             trim_line = line.strip()
             if not trim_line:
+                continue
+            if trim_line.startswith("#"):
+                marker = trim_line.lstrip("#").strip()
+                name, sep, value = marker.partition(":")
+                if sep and name.strip().lower() == "warp-mode":
+                    profile.warp_mode = value.strip().lower()
                 continue
             key, sep, value = trim_line.replace(" ", "").partition("=")
             if not sep:
@@ -278,6 +307,8 @@ def parse_wg_conf(conf_file: Path) -> WgProfile:
                 profile.mtu = value
             elif key == "Reserved":
                 profile.reserved_raw = value
+            elif key == "Endpoint":
+                profile.endpoint = value
     return profile
 
 
@@ -376,13 +407,6 @@ def load_endpoints(
     return endpoints
 
 
-def resolve_source_path(args: argparse.Namespace) -> Path:
-    """--file 优先；否则按 --source 映射到 result.csv / ip.txt。"""
-    if getattr(args, "file", None):
-        return Path(args.file)
-    return DIR_RESULT_CSV if args.source == "csv" else DIR_IP_TXT
-
-
 # ============================================================================
 # 第五部分 MASQUE 配置读取（masque-config.json）
 # ============================================================================
@@ -397,10 +421,41 @@ class MasqueConfig:
     # 消费者版为 consumer-masque.cloudflareclient.com；
     # Zero Trust 注册时 register.py 会写入 zt-masque.cloudflareclient.com
     server_name: str = MASQUE_SERVER_NAME
-    # Zero Trust 团队名（消费者版为空）与注册返回的专用端点
+    # register.py 写入的显式账号标记：consumer / zero_trust。
+    # 旧版 Zero Trust 配置没有 warp_mode，但有 zero_trust 团队名或 ZT 网段端点，
+    # 加载时自动补齐。
+    warp_mode: str = ""
+    # Zero Trust 团队名（消费者版为空）与注册返回的端点
     zero_trust: str = ""
     endpoint_v4: str = ""
     endpoint_v6: str = ""
+
+    @property
+    def is_zero_trust(self) -> bool:
+        return self.warp_mode == "zero_trust"
+
+
+def _host_in_network(host: str, *cidrs: str) -> bool:
+    """判断主机字符串（IPv4 / 去括号 IPv6）是否落在任一网段内。"""
+    host = str(host or "").strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(ip in ipaddress.ip_network(cidr) for cidr in cidrs)
+
+
+def masque_endpoint_is_zero_trust(endpoint_v4: str) -> bool:
+    """注册端点是否属于 Cloudflare Zero Trust 的 MASQUE IPv4 网段。
+
+    IPv6 网段 2606:4700:102::/48 与消费者版 ip.txt 重叠，不能用来判断，
+    因此只检查 IPv4 的 162.159.197.0/24。
+    """
+    return _host_in_network(endpoint_v4, ZT_MASQUE_V4_CIDR)
 
 
 def load_masque_config(path: Path = DIR_USQUE_CONF) -> MasqueConfig:
@@ -416,6 +471,18 @@ def load_masque_config(path: Path = DIR_USQUE_CONF) -> MasqueConfig:
         .replace("\n", "")
         .replace("-----END PUBLIC KEY-----", "")
     )
+    zero_trust = str(config.get("zero_trust") or "").strip()
+    endpoint_v4 = str(config.get("endpoint_v4") or "").strip()
+    endpoint_v6 = str(config.get("endpoint_v6") or "").strip()
+    warp_mode = str(config.get("warp_mode") or "").strip().lower()
+    if not warp_mode:
+        # 兼容旧配置：有团队名，或端点在 Zero Trust 网段内，即视为团队版。
+        # 不再依赖 server_name（两种账号下这些 SNI 都可能可用）。
+        warp_mode = (
+            "zero_trust"
+            if zero_trust or masque_endpoint_is_zero_trust(endpoint_v4)
+            else "consumer"
+        )
     return MasqueConfig(
         private_key=config["private_key"],
         public_key=pub_key,
@@ -425,67 +492,85 @@ def load_masque_config(path: Path = DIR_USQUE_CONF) -> MasqueConfig:
             config.get("server_name") or config.get("sni") or MASQUE_SERVER_NAME
         ).strip()
         or MASQUE_SERVER_NAME,
-        zero_trust=str(config.get("zero_trust") or "").strip(),
-        endpoint_v4=str(config.get("endpoint_v4") or "").strip(),
-        endpoint_v6=str(config.get("endpoint_v6") or "").strip(),
+        warp_mode=warp_mode,
+        zero_trust=zero_trust,
+        endpoint_v4=endpoint_v4,
+        endpoint_v6=endpoint_v6,
     )
 
 
-# Zero Trust 注册返回的端点默认使用的 MASQUE 端口（与 ip.txt 的端口集合一致）
+# Zero Trust 默认端点使用的端口集合（MASQUE 与 WireGuard 各自官方支持的回退端口）
 MASQUE_STANDARD_PORTS = ("443", "500", "1701", "4500", "4443", "8443", "8095")
+WG_STANDARD_PORTS = ("2408", "500", "1701", "4500")
 _ZT_ENDPOINT_NOTICE_SHOWN = False
+_ZT_WG_ENDPOINT_NOTICE_SHOWN = False
 
 
-def _join_host_port(host: str, port: str) -> str:
-    host = str(host).strip()
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
-    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+def _shuffled_endpoints(items) -> list[Endpoint]:
+    pool = list(items)
+    random.shuffle(pool)
+    return pool
 
 
-def masque_config_endpoints(config: MasqueConfig) -> list[Endpoint]:
-    """把 Zero Trust 注册返回的 IPv4/IPv6 端点展开成 ip:port 列表。"""
-    hosts = [host for host in (config.endpoint_v4, config.endpoint_v6) if host]
-    return [
-        split_endpoint(_join_host_port(host, port))
+def zero_trust_wg_endpoints() -> list[Endpoint]:
+    """162.159.193.0/24 的全部主机 × WireGuard 支持端口，打乱后作为默认数据源。"""
+    hosts = ipaddress.ip_network(ZT_WG_CIDR_V4).hosts()
+    return _shuffled_endpoints(
+        split_endpoint(f"{host}:{port}")
         for host in hosts
+        for port in WG_STANDARD_PORTS
+    )
+
+
+def zero_trust_masque_endpoints() -> list[Endpoint]:
+    """官方实测可用的 162.159.197.1 / .2 × MASQUE 支持端口，打乱后作为默认数据源。"""
+    return _shuffled_endpoints(
+        split_endpoint(f"{host}:{port}")
+        for host in ZT_MASQUE_V4_HOSTS
         for port in MASQUE_STANDARD_PORTS
-    ]
+    )
 
 
 def load_masque_endpoints(
     args: argparse.Namespace, config: MasqueConfig | None = None
 ) -> list[Endpoint]:
-    """MASQUE 端点来源：Zero Trust 默认用注册返回的端点，否则按 --source/--file。
+    """MASQUE 端点来源：Zero Trust 默认用官方 CIDR 端点，否则按 --source/--file。
 
-    Zero Trust 的 MASQUE 服务位于 162.159.197.0/24 / 2606:4700:102::/48，
-    与消费者版 ip.txt 中的 162.159.198/199 不同，因此默认优先使用注册端点；
-    显式传 --source/--file 时仍以用户指定的数据源为准。
+    Zero Trust 的 MASQUE 服务位于 162.159.197.0/24，官方与实测可用的默认入口为
+    162.159.197.1 / 162.159.197.2；显式 --source/--file 时仍以用户数据源为准。
     """
     global _ZT_ENDPOINT_NOTICE_SHOWN
     config = config or load_masque_config()
-    # 兼容早期只写了 server_name 的配置：SNI 不是消费者版时同样按 Zero Trust 处理
-    is_zero_trust = bool(config.zero_trust) or (
-        config.server_name != MASQUE_SERVER_NAME
-    )
-    explicit = bool(getattr(args, "file", None)) or getattr(
-        args, "source", None
-    ) is not None
-    if is_zero_trust and not explicit:
-        endpoints = masque_config_endpoints(config)
-        if endpoints:
-            if not _ZT_ENDPOINT_NOTICE_SHOWN:
-                hosts = ", ".join(
-                    host for host in (config.endpoint_v4, config.endpoint_v6) if host
-                )
-                print(
-                    f"[*] Zero Trust 模式：默认使用注册端点 {hosts}"
-                    "（可用 --source/--file 覆盖）"
-                )
-                _ZT_ENDPOINT_NOTICE_SHOWN = True
-            return endpoints
-        print("[!] Zero Trust 配置缺少注册端点，回退到 --source/--file 数据源")
+    if config.is_zero_trust and not source_is_explicit(args):
+        if not _ZT_ENDPOINT_NOTICE_SHOWN:
+            print(
+                "[*] Zero Trust 模式：默认使用官方 CIDR 端点 "
+                "162.159.197.1 / 162.159.197.2（可用 --source/--file 覆盖）"
+            )
+            _ZT_ENDPOINT_NOTICE_SHOWN = True
+        return zero_trust_masque_endpoints()
     return load_endpoints(resolve_protocol_source(args, "masque"))
+
+
+def load_wg_endpoints(
+    args: argparse.Namespace, profile: WgProfile | None = None
+) -> list[Endpoint]:
+    """WireGuard 端点来源：Zero Trust 默认用官方 CIDR 端点，否则按 --source/--file。
+
+    Zero Trust WireGuard 使用 162.159.193.0/24（消费者版数据文件里的地址不适用），
+    默认展开 CIDR 内全部主机并遍历端口后打乱；显式 --source/--file 时以用户为准。
+    """
+    global _ZT_WG_ENDPOINT_NOTICE_SHOWN
+    profile = profile or load_wg_profile()
+    if profile.is_zero_trust and not source_is_explicit(args):
+        if not _ZT_WG_ENDPOINT_NOTICE_SHOWN:
+            print(
+                "[*] Zero Trust 模式：默认使用官方 WireGuard CIDR 端点 "
+                "162.159.193.0/24（可用 --source/--file 覆盖）"
+            )
+            _ZT_WG_ENDPOINT_NOTICE_SHOWN = True
+        return zero_trust_wg_endpoints()
+    return load_endpoints(resolve_protocol_source(args, "wg"))
 
 
 # ============================================================================
@@ -868,7 +953,7 @@ def to_sn_uri(bean: AbstractBean, sn_type: str = "wg") -> str:
 #           add_source_args(parser, "txt")
 #           add_output_arg(parser, self.default_output)
 #       def run(self, args):
-#           endpoints = load_endpoints(resolve_source_path(args))
+#           endpoints = load_wg_endpoints(args)  # 或 load_masque_endpoints(args)
 #           ...
 # ============================================================================
 
@@ -933,11 +1018,27 @@ def protocol_type(value: str) -> str:
     )
 
 
+class _SourceAction(argparse.Action):
+    """记录 --source 是否由用户显式传入，供默认数据源判定。"""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_source_explicit", True)
+
+
+def source_is_explicit(args: argparse.Namespace) -> bool:
+    """--file/--source 是否由用户显式指定（而不是 argparse 的默认值）。"""
+    return bool(getattr(args, "_source_explicit", False)) or bool(
+        getattr(args, "file", None)
+    )
+
+
 def add_source_args(parser: argparse.ArgumentParser, default_source: str) -> None:
     parser.add_argument(
         "--source",
         choices=["csv", "txt"],
         default=default_source,
+        action=_SourceAction,
         help="优选 IP 数据源文件：csv=result.csv、txt=ip.txt"
         f"（默认：{default_source}）；只切换文件，行格式由内容自动识别",
     )
@@ -959,6 +1060,7 @@ def add_protocol_source_args(
         "--source",
         choices=["csv", "txt"],
         default=None,
+        action=_SourceAction,
         help="统一覆盖两类节点的数据源；留空时按协议默认（wg=result.csv、masque=ip.txt）",
     )
     parser.add_argument(
@@ -1195,7 +1297,7 @@ def collect_wg_nodes(
     amnezia_random, amnezia_fixed = amnezia_mode(args.amnezia)
 
     if picked is None:
-        endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
+        endpoints = load_wg_endpoints(args, profile)
         take = args.limit if limit is None else limit
         picked = pick_endpoints(endpoints, take, args.no_ipv6)
         source_total = len(endpoints)
@@ -1455,7 +1557,7 @@ class NekorayConverter(BaseConverter):
         addresses = profile.addresses or [WG_FALLBACK_ADDRESS]
         reserved = profile.reserved_list
 
-        endpoints = load_endpoints(resolve_source_path(args))
+        endpoints = load_wg_endpoints(args, profile)
         total = len(endpoints)
         lines = []
         for i, ep in enumerate(pick_endpoints(endpoints, args.limit, args.no_ipv6)):
@@ -1524,7 +1626,7 @@ class SnLinkConverter(BaseConverter):
         mtu = resolve_mtu(args.mtu, profile.mtu, DEFAULT_MTU_WG)
         reserved = profile.reserved_raw  # SN 链接里 reserved 按原始字符串序列化
 
-        endpoints = load_endpoints(resolve_source_path(args))
+        endpoints = load_wg_endpoints(args, profile)
         total = len(endpoints)
         results = []
         for i, ep in enumerate(pick_endpoints(endpoints, args.limit, args.no_ipv6)):
@@ -1592,7 +1694,7 @@ class ThroneConverter(BaseConverter):
         amnezia_random, amnezia_fixed = amnezia_mode(args.amnezia)
 
         if picked is None:
-            endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
+            endpoints = load_wg_endpoints(args, profile)
             picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
             source_total = len(endpoints)
         lines = []
@@ -1681,7 +1783,7 @@ class ThroneConverter(BaseConverter):
             )
         else:
             masque_endpoints = load_masque_endpoints(args)
-            wg_endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
+            wg_endpoints = load_wg_endpoints(args)
             masque_picked = pick_endpoints(masque_endpoints, args.limit, args.no_ipv6)
             wg_picked = pick_endpoints(wg_endpoints, args.limit, args.no_ipv6)
             wg_count, masque_count = mixed_quotas(
@@ -1754,7 +1856,7 @@ class HiddifyConverter(BaseConverter):
         scheme = "awg" if (amnezia_random or amnezia_fixed) else "wg"
 
         if picked is None:
-            endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
+            endpoints = load_wg_endpoints(args, profile)
             picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
             source_total = len(endpoints)
         lines = []
@@ -1829,7 +1931,7 @@ class HiddifyConverter(BaseConverter):
         total = args.limit
         masque_endpoints = load_masque_endpoints(args)
         masque_picked = pick_endpoints(masque_endpoints, total // 2, args.no_ipv6)
-        wg_endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
+        wg_endpoints = load_wg_endpoints(args)
         wg_picked = pick_endpoints(
             wg_endpoints, total - len(masque_picked), args.no_ipv6
         )
@@ -1886,7 +1988,7 @@ class NyameBoxConverter(BaseConverter):
         reserved = "-".join(map(str, profile.reserved_list))
         amnezia_random, amnezia_fixed = amnezia_mode(args.amnezia)
 
-        endpoints = load_endpoints(resolve_source_path(args))
+        endpoints = load_wg_endpoints(args, profile)
         total = len(endpoints)
         lines = []
         for i, ep in enumerate(pick_endpoints(endpoints, args.limit, args.no_ipv6)):
@@ -2024,7 +2126,7 @@ class _V2rayDustBase(BaseConverter):
         addr = ",".join(addresses).replace(" ", "")
 
         if picked is None:
-            endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
+            endpoints = load_wg_endpoints(args, profile)
             picked = pick_endpoints(endpoints, args.limit, args.no_ipv6)
             source_total = len(endpoints)
         lines = []
@@ -2093,7 +2195,7 @@ class _V2rayDustBase(BaseConverter):
             )
         else:
             masque_endpoints = load_masque_endpoints(args)
-            wg_endpoints = load_endpoints(resolve_protocol_source(args, "wg"))
+            wg_endpoints = load_wg_endpoints(args)
             masque_picked = pick_endpoints(masque_endpoints, args.limit, args.no_ipv6)
             wg_picked = pick_endpoints(wg_endpoints, args.limit, args.no_ipv6)
             wg_count, masque_count = mixed_quotas(

@@ -170,10 +170,20 @@ python register.py --type masque --team your-team --access-jwt "com.cloudflare.w
 说明：
 
 - 不传 `--team` 时，`register.py` 的行为与原来完全一致，仍注册消费者版 WARP。
-- Zero Trust MASQUE 的 SNI 会写入 `配置文件/masque-config.json` 的 `server_name`，并默认使用注册返回的 Zero Trust 端点（`162.159.197.0/24`、`2606:4700:102::/48`）；需要自定义优选 IP 时仍可传 `--source` / `--file`。
+- **Service Token 在哪拿**：Cloudflare Zero Trust 控制台 → `Access controls` → `Service credentials` → `Service Tokens` → `Create Service Token`。`Client Secret` 只在创建成功时显示一次，关闭页面后无法再查看，只能重新生成。另外，登录用的 Access 应用（`<team>.cloudflareaccess.com` 对应的应用）需要配置一条 `Service Auth` 策略，把该 Service Token 加入允许列表，否则注册会返回 401/403。
+- 注册结果会在配置里写入显式标记，`main.py` 只按标记决定默认端点，不再靠 `server_name` 猜测账号类型：
+  - `配置文件/masque-config.json` 的 `"warp_mode": "consumer" | "zero_trust"`；
+  - `配置文件/wg-config.conf` 首行的 `# warp-mode: consumer | zero_trust`。
+  - 旧配置没有标记时：MASQUE 若带 `zero_trust` 团队名或端点 IPv4 在 `162.159.197.0/24` 内，按团队版处理（IPv6 网段与消费者版重叠，不参与判断）；WireGuard 若 `Endpoint` 落在 `162.159.193.0/24` 内，按团队版处理。
+- 团队版默认端点（仅当没有显式传 `--source` / `--file` 时生效）：
+  - WireGuard：`162.159.193.0/24` 全部主机 × 支持端口 `2408/500/1701/4500`，随机打乱后作为数据源；
+  - MASQUE：`162.159.197.0/24` 中实测可用的 `162.159.197.1`、`162.159.197.2` × 支持端口，随机打乱后作为数据源（IPv6 暂未纳入）。
+- 需要自定义优选 IP 时照常传 `--source` / `--file`，会覆盖上面的默认端点。
+- `server_name` 只作为 TLS SNI 使用（默认 `zt-masque.cloudflareclient.com`），不再参与账号类型判断；若某个域名在你的网络下不稳定，可直接编辑该字段切换（`consumer-masque.cloudflareclient.com`、`notifications.cloudflareclient.com`、`api.devices.cloudflareclient.com` 等均可尝试）。
 - Zero Trust WireGuard 会直接写入 `配置文件/wg-config.conf`，无需额外参数。
-- 可用 `--device-name NAME` 指定设备名称；如果 Service Token 方式注册 MASQUE 失败，可改用浏览器回调 `--access-jwt`。
+- 可用 `--device-name NAME` 指定设备名称；如果 Service Token 方式注册 MASQUE 失败，可改用浏览器回调 `--access-jwt`。Access JWT 有效期很短，报 `token is expired` / `code 1039` 时重新获取即可。
 - 该功能依赖 Cloudflare 未公开接口，可能随客户端版本变化，请仅用于自己有权使用的组织。
+- 入口IP：https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/deployment/firewall/#warp-ingress-ip
 
 注意：注册wg和masque账号的，请勿滥用，不要使劲薅。
 

@@ -110,8 +110,15 @@ class CloudflareRegistrationBase:
             **kwargs,
         )
         if not response.ok:
+            detail = response.text
+            hint = ""
+            if "token is expired" in detail or '"code":1039' in detail:
+                hint = (
+                    "\n提示：Access JWT 已过期。请重新登录获取新的回调地址，"
+                    "或改用 Access Service Token（CF_CLIENT_ID / CF_CLIENT_SECRET）。"
+                )
             raise requests.HTTPError(
-                f"HTTP {response.status_code}: {response.text}", response=response
+                f"HTTP {response.status_code}: {detail}{hint}", response=response
             )
         return response
 
@@ -178,6 +185,29 @@ class CloudflareRegistrationBase:
                 return match.group(1)
         return ""
 
+    @staticmethod
+    def _jwt_expiry(token):
+        """解析 Access JWT 的 exp 声明（不校验签名）；无法解析时返回 None。"""
+        try:
+            payload = str(token).split(".")[1]
+            payload += "=" * (-len(payload) % 4)
+            data = json.loads(base64.urlsafe_b64decode(payload))
+            return datetime.fromtimestamp(float(data["exp"]), UTC)
+        except (IndexError, KeyError, TypeError, ValueError):
+            return None
+
+    def _check_assertion_expiry(self, assertion):
+        """提前拦下已过期的 Access JWT，给出可操作的提示。"""
+        expiry = self._jwt_expiry(assertion)
+        if expiry is not None and expiry <= datetime.now(UTC):
+            raise ValueError(
+                f"Access JWT 已于 {expiry.strftime('%Y-%m-%d %H:%M:%S UTC')} 过期；"
+                "请重新在浏览器打开 https://<team>.cloudflareaccess.com/warp 登录，"
+                "粘贴新的回调地址，或改用 Access Service Token"
+                "（CF_CLIENT_ID / CF_CLIENT_SECRET）"
+            )
+        return assertion
+
     def _fetch_service_token_assertion(self, team, client_id, client_secret):
         """用 Access Service Token 换取 JWT（cfmesh 的非交互方式）。"""
         url = f"https://{team}.cloudflareaccess.com/warp"
@@ -202,7 +232,9 @@ class CloudflareRegistrationBase:
         team = self.normalize_zero_trust_team(self.zero_trust.team)
         raw = self.zero_trust.access_jwt.strip()
         if raw:
-            return self._parse_zero_trust_callback(team, raw)
+            return self._check_assertion_expiry(
+                self._parse_zero_trust_callback(team, raw)
+            )
 
         client_id = (
             self.zero_trust.access_client_id.strip()
@@ -217,7 +249,9 @@ class CloudflareRegistrationBase:
                 raise ValueError(
                     "使用 Access Service Token 需要同时提供 Client ID 和 Client Secret"
                 )
-            return self._fetch_service_token_assertion(team, client_id, client_secret)
+            return self._check_assertion_expiry(
+                self._fetch_service_token_assertion(team, client_id, client_secret)
+            )
 
         login_url = f"https://{team}.cloudflareaccess.com/warp"
         print(f"[*] 请在浏览器打开并完成 Zero Trust 登录：\n    {login_url}")
@@ -229,7 +263,9 @@ class CloudflareRegistrationBase:
             raw = input("请粘贴回调地址或 Access JWT：").strip()
         except (EOFError, KeyboardInterrupt):
             raise ValueError("未提供 Zero Trust 回调，已取消") from None
-        return self._parse_zero_trust_callback(team, raw)
+        return self._check_assertion_expiry(
+            self._parse_zero_trust_callback(team, raw)
+        )
 
     @staticmethod
     def _zero_trust_headers():
@@ -524,6 +560,8 @@ class MasqueConfigGenerator(CloudflareRegistrationBase):
             "endpoint_h2_v6": endpoint_v6,
             "endpoint_pub_key": endpoint_pub_key,
             "server_name": server_name,
+            # 本程序据此决定是否使用 Zero Trust 官方 CIDR 端点，避免误用优选文件
+            "warp_mode": "zero_trust" if self.zero_trust.enabled else "consumer",
             "license": account.get("license", ""),
             "ttl": self.ttl_local(res1.get("account", {}) or account),
             "id": device_id,
@@ -718,6 +756,10 @@ class WireGuardConfigGenerator(CloudflareRegistrationBase):
                 return False
 
             print("[OK] WireGuard 注册成功！")
+
+        # 本程序据此决定是否使用 Zero Trust 官方 CIDR 端点，避免误用优选文件
+        warp_mode = "zero_trust" if self.zero_trust.enabled else "consumer"
+        config_text = f"# warp-mode: {warp_mode}\n{config_text}"
 
         if verbose:
             print("以下是生成的配置：\n")
