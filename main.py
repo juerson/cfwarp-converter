@@ -705,7 +705,8 @@ def resolve_masque_cert_sha(
 ) -> str:
     """确定 MASQUE 证书指纹（固定逻辑，如下）：
 
-    1. --cert-sha 显式指定 → 校验 64 位 hex 后强行采用并写入缓存，不做连通性验证；
+    1. --cert-sha 显式指定 → 校验 64 位 hex 后只用于本次生成，不写入缓存、
+       不做连通性验证（避免手工填错的值长期污染缓存）；
     2. 缓存未过期（看 updated 字段，7 天内）→ 直接用缓存值，不联网；
     3. 缓存缺失/过期 → 逐个节点（最多 3 个）QUIC 现抓，成功即更新缓存备用；
     4. 现抓全部失败 → 报错退出、不生成任何节点（避免带过期指纹产出不可用链接）；
@@ -715,7 +716,7 @@ def resolve_masque_cert_sha(
     if sha:
         if not re.fullmatch(r"[0-9a-f]{64}", sha):
             die(f"--cert-sha 需要 64 位 hex 指纹，收到：{explicit!r}")
-        _masque_cert_cache_write(sha, sni)  # 强行采用并覆盖缓存，不管能否连通验证
+        # 只作为本次运行的覆盖值，不写缓存：手误填错时不会影响后续生成
         return sha
     cached = _masque_cert_cache_read(sni)
     if cached:
@@ -2094,7 +2095,7 @@ class _V2rayDustBase(BaseConverter):
             default="",
             help="MASQUE 服务器证书 SHA-256 指纹（64 位 hex）：留空自动 QUIC 抓取"
             "（缓存到 配置文件/masque-cert-sha.json，7 天内直接复用）；"
-            "指定时强行采用并写入缓存，不做连通性验证",
+            "指定时只覆盖本次生成，不写入缓存，也不做连通性验证",
         )
 
     def run(self, args: argparse.Namespace) -> None:

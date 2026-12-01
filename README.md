@@ -94,7 +94,7 @@ cfwarp转换工具集，将 Cloudflare WARP 官方的 WireGuard（AmneziaWG ） 
 
   注意：**clash-rs** API服务需要secret密码，自己在配置文件中修改，或转换前在`配置文件\clash-rs.yaml`中修改 `secret: "clashrs-9093"`。
 
-- 7、v2rayN/v2rayNG 的 masque 链接需要服务器证书指纹（v2rayN 的 CertSha / v2rayNG 分享链接里的 pcs 参数，即服务器证书 DER 的 SHA-256，只能在线 QUIC 握手抓取、无法离线推导）：固定逻辑为「缓存未过期（7 天，看 `配置文件\masque-cert-sha.json` 的 updated）直接复用 → 过期/文件不在就自动重抓并更新缓存 → 重抓失败就报错停止生成（避免产出不可用链接）」；`--cert-sha` 指定时强行采用并写入缓存，不做连通性验证（v2rayNG 节点编辑页可以抓到指纹）。
+- 7、v2rayN/v2rayNG 的 masque 链接会带上服务器证书指纹（v2rayN 的 CertSha / v2rayNG 分享链接里的 pcs 参数，即服务器证书 DER 的 SHA-256，只能在线 QUIC 握手抓取、无法离线推导），用于证书固定（pinning）：固定逻辑为「缓存未过期（7 天，看 `配置文件\masque-cert-sha.json` 的 updated）直接复用 → 过期/文件不在就自动重抓并更新缓存 → 重抓失败就报错停止生成（避免产出不可用链接）」。指纹不是必须固定：团队版和消费者版的 `consumer-masque` / `zt-masque` 等 SNI 由 Cloudflare 共用同一张证书，自动抓到的值一致；如果不想固定，可以删除 `masque-cert-sha.json` 中对应条目并让客户端留空，改走系统 CA 校验，证书轮换时也不会失效。`--cert-sha` 只覆盖本次生成、不写入缓存（避免手误填错的值长期污染缓存），也不做连通性验证（v2rayNG 节点编辑页可以抓到指纹）。
 
 
 ### 二、使用
