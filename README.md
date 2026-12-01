@@ -170,7 +170,12 @@ python register.py --type masque --team your-team --access-jwt "com.cloudflare.w
 说明：
 
 - 不传 `--team` 时，`register.py` 的行为与原来完全一致，仍注册消费者版 WARP。
-- **Service Token 在哪拿**：Cloudflare Zero Trust 控制台 → `Access controls` → `Service credentials` → `Service Tokens` → `Create Service Token`。`Client Secret` 只在创建成功时显示一次，关闭页面后无法再查看，只能重新生成。另外，登录用的 Access 应用（`<team>.cloudflareaccess.com` 对应的应用）需要配置一条 `Service Auth` 策略，把该 Service Token 加入允许列表，否则注册会返回 401/403。
+- **Service Token 在哪拿、怎么放行**：
+  1. Zero Trust → `Access controls` → `Service credentials` → `Service Tokens` → `Create Service Token`。`Client Secret` 只在创建成功时显示一次。
+  2. 同一个控制台 → `Access controls` → `Policies` → 新建策略：**Action 选 `Service Auth`（不是 `Allow`）**，Include → 选择器 `Service Token` → 选中刚创建的 Token → 保存。
+  3. 把这个策略加到设备注册权限：`Team & Resources` → `Devices` → `Device profiles` → `Management` → `Device enrollment` → `Device enrollment permissions` → `Manage` → `Policies` 标签 → 添加第 2 步的策略 → `Save`。（旧版界面在 `Settings` → `WARP Client` → `Device enrollment` → `Manage`）
+  4. 验证：`Team & Resources` → `Devices` 里新设备的 `Email` 显示为 `non_identity@<team>.cloudflareaccess.com`，说明走的是 Service Token。
+  - 注意：它不在 `Access controls` → `Applications` 的普通应用列表里，而是 WARP 设备注册专用权限；用浏览器登录拿 `--access-jwt` 时不需要这一步。
 - 注册结果会在配置里写入显式标记，`main.py` 只按标记决定默认端点，不再靠 `server_name` 猜测账号类型：
   - `配置文件/masque-config.json` 的 `"warp_mode": "consumer" | "zero_trust"`；
   - `配置文件/wg-config.conf` 首行的 `# warp-mode: consumer | zero_trust`。
