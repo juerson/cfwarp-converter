@@ -501,7 +501,7 @@ def load_masque_config(path: Path = DIR_USQUE_CONF) -> MasqueConfig:
 
 # Zero Trust 默认端点使用的端口集合（MASQUE 与 WireGuard 各自官方支持的回退端口）
 MASQUE_STANDARD_PORTS = ("443", "500", "1701", "4500", "4443", "8443", "8095")
-WG_STANDARD_PORTS = ("2408", "500", "1701", "4500")
+WG_STANDARD_PORTS = ("2408", "1701", "4500") # 500
 
 
 def _shuffled_endpoints(items) -> list[Endpoint]:
@@ -746,7 +746,9 @@ def fetch_masque_cert_sha256(
     try:
         return asyncio.run(_with_timeout())
     except TimeoutError as error:
-        raise MasqueCertError(f"QUIC 握手超时（{timeout:g}s）：{server}:{port}") from error
+        raise MasqueCertError(
+            f"QUIC 握手超时（{timeout:g}s）：{server}:{port}"
+        ) from error
     except OSError as error:
         raise MasqueCertError(f"QUIC 连接失败：{server}:{port}（{error}）") from error
 
@@ -849,7 +851,9 @@ def build_v2rayn_masque_link(
     }
     encoded = (
         base64.urlsafe_b64encode(
-            json.dumps(profile, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            json.dumps(profile, ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            )
         )
         .decode("ascii")
         .rstrip("=")
@@ -1075,7 +1079,7 @@ class _SourceAction(argparse.Action):
 
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)
-        setattr(namespace, "_source_explicit", True)
+        namespace._source_explicit = True
 
 
 def source_is_explicit(args: argparse.Namespace) -> bool:
