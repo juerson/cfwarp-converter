@@ -29,15 +29,15 @@ BASE_DIR = (
 DEFAULT_MASQUE_OUTPUT = BASE_DIR / "配置文件" / "masque-config.json"
 DEFAULT_WG_OUTPUT = BASE_DIR / "配置文件" / "wg-config.conf"
 
-CONSUMER_API_URL = "https://api.cloudflareclient.com/v0a4471"
-CONSUMER_CLIENT_VERSION = "a-6.35-4471"
+CONSUMER_API_URL = "https://api.cloudflareclient.com/v0a5722"
+CONSUMER_CLIENT_VERSION = "a-6.38.12-5722"
 CONSUMER_MASQUE_SERVER_NAME = "consumer-masque.cloudflareclient.com"
 
 # Zero Trust 设备注册接口（来自 pbtrung/cfmesh），用于 WireGuard；
 # MASQUE 走消费者 API + Access JWT（来自 usque-app），见 register_zero_trust_masque。
-ZERO_TRUST_API_URL = "https://zero-trust-client.cloudflareclient.com/v0a2158"
-ZERO_TRUST_CLIENT_VERSION = "a-6.30-3596"
-ZERO_TRUST_USER_AGENT = "okhttp/3.12.1"
+ZERO_TRUST_API_URL = "https://zero-trust-client.cloudflareclient.com/v0a5721"
+ZERO_TRUST_CLIENT_VERSION = "a-2.5.8-5721"
+ZERO_TRUST_USER_AGENT = "okhttp/5.5.1"
 ZERO_TRUST_SNI = "zt-masque.cloudflareclient.com"
 
 
@@ -60,7 +60,7 @@ class CloudflareRegistrationBase:
     def __init__(self, zero_trust=None):
         self.api_url = CONSUMER_API_URL
         self.headers = {
-            "User-Agent": "WARP for Android",
+            "User-Agent": "okhttp/5.5.1",
             "CF-Client-Version": CONSUMER_CLIENT_VERSION,
             "Content-Type": "application/json; charset=UTF-8",
             "Accept": "application/json",
