@@ -239,26 +239,26 @@ CLIENT_ALIASES = {
     "nekoray": "nekoray v4.0.1",
     "sn": "Android NekoBox",
     "throne": "Throne PC/Android",
+    "hiddify": "Hiddify PC/Android",
     "nyamebox": "NyameBox/NekoBox",
-    "v2rayn": "v2rayN PC 端",
-    "v2rayng": "v2rayNG 安卓端",
-    "mihomo": "mihomo 内核",
-    "clashrs": "clash-rs 内核",
-    "singbox": "sing-box/sing-box-lx 内核",
-    "hiddify": "Hiddify",
+    "v2rayn": "v2rayN PC",
+    "v2rayng": "v2rayNG Android",
+    "mihomo": "mihomo Core",
+    "clashrs": "clash-rs Core",
+    "singbox": "sing-box/sing-box-lx Core",
 }
 
-# 这些客户端的 --source 支持"按协议默认"：留空时 wg=result.csv、masque=ip.txt
-PROTOCOL_SOURCE_CLIENTS = {
-    "throne", "mihomo", "singbox", "hiddify", "v2rayn", "v2rayng"
-}
+# 数据源下拉框默认一律为"默认"（留空），切换客户端时不再指向 csv，
+# 由程序自动判断：显式 `--source`/`--file` > 团队版官方端点 > 消费版协议默认文件（wg=result.csv、masque=ip.txt）
+# 如需恢复"某客户端切换时强制指向固定文件"，取消下面两行注释并把生成处的 data-source 改回：
+# f'{"" if name in PROTOCOL_SOURCE_CLIENTS else CONVERTERS[name].default_source}">'
+# PROTOCOL_SOURCE_CLIENTS = {"throne", "mihomo", "singbox", "hiddify", "v2rayn", "v2rayng"}
 
 
 def _form_fields() -> str:
     """渲染固定字段集；data-clients 声明各参数的可用客户端，JS 按 client 启用/禁用。"""
     options = "".join(
-        f'<option value="{name}" data-source="'
-        f'{"" if name in PROTOCOL_SOURCE_CLIENTS else CONVERTERS[name].default_source}">'
+        f'<option value="{name}" data-source="">'
         f"{name} ({CLIENT_ALIASES.get(name, name)})</option>"
         for name in CONVERTERS
     )
@@ -269,12 +269,11 @@ def _form_fields() -> str:
             f'<select name="protocol" data-default="wg" onchange="applySupport()"{_client_attr("protocol")}>'
             '<option value="wg">wg</option>'
             '<option value="masque">masque</option>'
-
-            '<option value="mix">wg + masque 混合（对半分配上限）</option></select></label>'
+            '<option value="mix">mix (wg+masque)</option></select></label>'
         ),
         (
             f'<label>数据源 <select name="source" data-default=""{_client_attr("source")}>'
-            '<option value="">按协议默认（wg=result.csv / masque=ip.txt）</option>'
+            '<option value="">默认</option>'
             '<option value="csv">csv (result.csv)</option>'
             '<option value="txt">txt (ip.txt)</option></select></label>'
         ),
@@ -316,13 +315,13 @@ def _openvpn_form_fields() -> str:
         f'<label>客户端（转换目标）<select name="client" onchange="openvpnChangeClient()">{client_options}</select></label>',
         (
             '<label>主协议<select name="mix" data-default="wg" onchange="openvpnMix()">'
-            '<option value="wg">全 wg</option>'
-            '<option value="masque">全 masque</option>'
-            '<option value="mix">wg + masque 混合（对半分配上限）</option></select></label>'
+            '<option value="wg">wg</option>'
+            '<option value="masque">masque</option>'
+            '<option value="mix">mix (wg+masque)</option></select></label>'
         ),
         (
             '<label>数据源<select name="source" data-default="">'
-            '<option value="">按协议默认（wg=result.csv / masque=ip.txt）</option>'
+            '<option value="">默认</option>'
             '<option value="csv">csv (result.csv)</option>'
             '<option value="txt">txt (ip.txt)</option></select></label>'
         ),
@@ -621,7 +620,9 @@ def _run_client_in_memory(client: str, argv: list[str]) -> str:
             conv.run(args)
     except SystemExit as error:  # die() 用 sys.exit 报错，转为 400 纯文本
         reason = captured.getvalue().strip()
-        raise ValueError(reason or f"转换参数或配置文件有误（退出码 {error.code}）") from error
+        raise ValueError(
+            reason or f"转换参数或配置文件有误（退出码 {error.code}）"
+        ) from error
     finally:
         chunks = _local.sink
         _local.sink = None
