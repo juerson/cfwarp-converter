@@ -865,7 +865,7 @@ def build_v2rayng_masque_link(
     config: MasqueConfig, endpoint: Endpoint, remarks: str, cert_sha: str
 ) -> str:
     """生成 v2rayNG 安卓端 masque 链接（MasqueFmt.toUri 格式，参数序与实机导出一致）。"""
-    address = f"{config.ipv4}/32\n{config.ipv6}/128"  # v2rayNG 用 \n 分隔两族地址
+    address = f"{config.ipv4}/32,{config.ipv6}/128"  # v2rayNG 用 逗号 分隔两族地址
     query = [
         ("vcn", config.server_name),  # 服务器域名核对（verifyPeerCertByName）
         ("pcs", cert_sha),  # 证书指纹（pinnedCA256）
